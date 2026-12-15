@@ -213,6 +213,8 @@ That's it! VectHare will be downloaded and enabled automatically.
 
 ### Step 3: (Optional) Install Similharity Plugin
 
+Update the plugin and extension together when using shared Qdrant storage. The plugin reports each logical collection separately and scopes reads, edits, and purges to that collection.
+
 **Only needed for the Qdrant backend!**
 
 ```bash
@@ -254,8 +256,10 @@ Look for the update notification in the Extensions panel, or manually check with
 | **Enable Auto-Sync** | Automatically vectorize new messages |
 | **Chunking Strategy** | Per Message, Conversation Turns, Message Batch, Per Scene |
 | **Score Threshold** | Minimum similarity to include chunk (0.0-1.0) |
-| **Query Depth** | How many chunks to retrieve |
-| **Insert Count** | How many chunks to inject into prompt |
+| **Query Depth** | How many recent messages activation triggers and conditions can scan (1–100, default 2). Each trigger or pattern can set a shorter scan depth. |
+| **Max Entries to Inject** | How many chunks to inject into the prompt |
+
+Query Depth limits activation checks. Semantic search uses the latest user message and the end of the latest reply separately. World Info has its own query depth.
 
 ### ⏰ Temporal Decay
 | Setting | Description |

@@ -37,7 +37,7 @@ import { processChunkGroups, mergeVirtualLinks } from './chunk-groups.js';
 import { createDebugData, setLastSearchDebug, addTrace, recordChunkFate } from '../ui/search-debug.js';
 import { LRUCache } from '../utils/data-structures.js';
 import '../../../../../script.js'; // side effects only
-import { EXTENSION_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
+import { normalizeQueryDepth, EXTENSION_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
 import { estimateChunkTokens, isNamedChunk, resolveRetrievalBudgets, selectFinalChunks } from './retrieval-budget.js';
 import { fuseCollectionResults } from './collection-fusion.js';
 import { configureLogger, logger } from '../utils/logger.js';
@@ -373,7 +373,7 @@ async function applyChunkConditions(chunks, chat, settings, trackActivations = t
     }
 
     // Build search context for condition evaluation
-    const context = buildSearchContext(chat, settings.query || 10, chunksWithConditions, {
+    const context = buildSearchContext(chat, normalizeQueryDepth(settings.query), chunksWithConditions, {
         generationType: settings.generationType || 'normal',
         isGroupChat: settings.isGroupChat || false,
         currentCharacter: settings.currentCharacter || null,
@@ -1865,7 +1865,7 @@ function resolveStickyLore(selected, settings, finalK, activeCollections) {
         finalK,
         settings.position, settings.depth, settings.score_threshold,
         settings.rag_context, settings.rag_xml_tag,
-        settings.query_tail_chars, settings.keyword_scan_messages, settings.embedding_query_prefix,
+        normalizeQueryDepth(settings.query), settings.query_tail_chars, settings.keyword_scan_messages, settings.embedding_query_prefix,
         settings.summary_context_chars, settings.lore_max_tokens,
     ]);
     // Counting user messages leaves swipes and regenerates out of the age.
@@ -2017,7 +2017,7 @@ export async function rearrangeChat(chat, settings, type) {
         let activeCollections = [];
         const collectionDecisions = [];
         if (hasCollections) {
-            const searchContext = buildSearchContext(chat, settings.query || 10, [], {
+            const searchContext = buildSearchContext(chat, normalizeQueryDepth(settings.query), [], {
                 generationType: type || 'normal',
                 isGroupChat: getContext().groupId != null,
                 currentCharacter: getContext().name2 || null,

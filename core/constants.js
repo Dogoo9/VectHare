@@ -21,6 +21,15 @@ export const EXTENSION_PROMPT_TAG = '3_vecthare';
 // PERFORMANCE & RATE LIMITING
 // =============================================================================
 
+/** Recent messages available to collection triggers and activation rules. */
+export const MAX_QUERY_DEPTH = 100;
+export const DEFAULT_QUERY_DEPTH = 2;
+
+export function normalizeQueryDepth(value, fallback = DEFAULT_QUERY_DEPTH) {
+    const depth = Number.parseInt(value, 10);
+    return Number.isFinite(depth) ? Math.min(MAX_QUERY_DEPTH, Math.max(1, depth)) : fallback;
+}
+
 /** LRU cache size for hash computations */
 export const HASH_CACHE_SIZE = 10000;
 

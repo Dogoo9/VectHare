@@ -911,13 +911,15 @@ export function filterChunksByConditions(chunks, baseContext) {
  * @returns {object} Search context
  */
 export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], metadata = {}) {
-    const recentMessages = chat.slice(-contextWindow).map(m => m.mes || '');
+    const recent = chat.slice(-contextWindow);
+    const recentMessages = recent.map(m => m.mes || '');
+    const messageRoles = recent.map(m => m.is_system ? 'system' : m.is_user ? 'user' : 'assistant');
     const lastMessage = chat[chat.length - 1] || {};
     //currentCharacterId: metadata.currentCharacterId || null,
     //currentChatId: metadata.currentChatId || null,
 
     // Extract speakers from recent messages
-    const messageSpeakers = chat.slice(-contextWindow).map(m => {
+    const messageSpeakers = recent.map(m => {
         if (m.name) return m.name;
         return m.is_user ? 'User' : 'Character';
     });
@@ -929,6 +931,7 @@ export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], 
 
     return {
         recentMessages,
+        messageRoles,
         lastSpeaker: lastMessage.name || (lastMessage.is_user ? 'User' : 'Character'),
         messageCount: chat.length,
         activeChunks,

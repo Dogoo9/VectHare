@@ -371,6 +371,8 @@ async function discoverViaPlugin(settings) {
 
             for (const collection of data.collections) {
                 const backend = collection.backend || 'standard';
+                // Shared tenants and separate indexes use different storage layouts.
+                if (backend === 'qdrant' && !!collection.multitenancy !== !!settings.qdrant_multitenancy) continue;
 
                 // Strip backend prefix from collection.id if it's already there
                 // Some backends (like Qdrant) may return IDs with backend prefix

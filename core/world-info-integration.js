@@ -21,7 +21,7 @@ import {
 import { parseRegistryKey } from './collection-ids.js';
 import { buildLorebookCollectionId } from './collection-ids.js';
 import { setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
-import { EXTENSION_PROMPT_TAG } from './constants.js';
+import { normalizeQueryDepth, EXTENSION_PROMPT_TAG } from './constants.js';
 import { buildSearchContext } from './conditional-activation.js';
 import { loadWorldInfo } from '../../../../world-info.js';
 import { logger } from '../utils/logger.js';
@@ -99,7 +99,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
 
     const semanticEntries = [];
     // Lower threshold for hybrid search since RRF fusion produces lower absolute scores
-    const baseThreshold = settings.world_info_threshold || 0.3;
+    const baseThreshold = settings.world_info_threshold ?? 0.3;
     const threshold = settings.hybrid_search_enabled ? baseThreshold * 0.8 : baseThreshold;
     const configuredTopK = settings.world_info_top_k || 3;
     // "Enabled for all entries" must widen the actual backend query, not just
@@ -113,7 +113,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     const context = getContext();
     const searchContext = buildSearchContext(
         context.chat || [],
-        settings.query || 10,
+        normalizeQueryDepth(settings.query),
         recentMessages,
         {
             generationType: 'normal',
@@ -451,7 +451,7 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
         // value first so disabled activation and zero-hit searches cannot leak
         // stale lore into the next prompt.
         const position = settings?.position || 0;
-        const depth = settings?.depth || 2;
+        const depth = settings?.depth ?? 2;
         setExtensionPrompt(EXTENSION_PROMPT_TAG, '', position, depth, false);
         if (!settings || !settings.enabled_world_info) return [];
 
@@ -459,8 +459,7 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
 
         const recentMessages = chat
             .filter(m => !m.is_system)
-            .reverse()
-            .slice(0, settings.world_info_query_depth || settings.query || 3)
+            .slice(-(settings.world_info_query_depth || 3))
             .map(m => (m.mes || '').toString());
 
         const entries = await getSemanticWorldInfoEntries(recentMessages, normalizedActiveEntries, settings);
@@ -475,7 +474,7 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
         const fullText = (settings.rag_context ? settings.rag_context + '\n\n' : '') + text;
 
         // Inject into ST extension prompt tag so generation will include it
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, fullText, settings.position || 0, settings.depth || 2, false);
+        setExtensionPrompt(EXTENSION_PROMPT_TAG, fullText, position, depth, false);
         logger.debug(`VectHare: Injected ${entries.length} semantic WI entries into prompt`);
         return entries;
     } catch (err) {

@@ -11,6 +11,7 @@ import {
 import { icons } from "./icons.js";
 import { openVisualizer } from "./chunk-visualizer.js";
 import { escapeHtml } from "../utils/html.js";
+import { qdrantTarget } from '../backends/qdrant.js';
 import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
 import { browserState } from "./database-browser-state.js";
@@ -78,7 +79,7 @@ async function scanKeywords() {
       try {
         const response = await pluginRequest('/chunks/list', { body: {
             backend: collection.backend || "vectra",
-            collectionId: collection.id,
+            ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
             source: collection.source || "transformers",
             model: collection.model || "",
             limit: 500,
@@ -474,7 +475,7 @@ function renderSearchResults(results, query, originalResults = null) {
         // Use unified plugin endpoint
         const response = await pluginRequest('/chunks/list', { body: {
             backend: collection.backend || "vectra",
-            collectionId: collection.id,
+            ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
             source: collection.source || "transformers",
             model: collection.model || "",
             limit: 1000, // Get first 1000 chunks

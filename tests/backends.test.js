@@ -565,8 +565,36 @@ describe('QdrantBackend', () => {
 
             const callBody = JSON.parse(fetchMock.mock.calls[0][1].body);
             expect(callBody.collectionId).toBe('vecthare_multitenancy');
-            expect(callBody.filter).toBeDefined();
-            expect(callBody.filter.must[0].key).toBe('content_type');
+            expect(callBody.filters).toEqual({ sourceId: 'vh:chat:abc123' });
+        });
+
+        it('routes reads, writes and purges through the same logical tenant', async () => {
+            const settings = { ...defaultSettings, qdrant_multitenancy: true };
+            const key = 'qdrant:openai:vh:chat:a&b';
+            const target = { collectionId: 'vecthare_multitenancy', filters: { sourceId: 'vh:chat:a&b' } };
+            fetchMock.mockImplementation(async () => mockFetchResponse({ items: [], results: [] }));
+            await backend.listChunks(key, settings);
+            await backend.queryCollection(key, 'text', 5, settings);
+            await backend.hybridQuery(key, 'text', 5, settings);
+            await backend.getStats(key, settings);
+            await backend.updateChunkText(key, 42, 'new text', settings);
+            await backend.updateChunkMetadata(key, 42, { importance: 0 }, settings);
+            await backend.deleteVectorItems(key, [42], settings);
+            await backend.purgeVectorIndex(key, settings);
+            expect(fetchMock).toHaveBeenCalledTimes(8);
+            for (const [, init] of fetchMock.mock.calls) expect(JSON.parse(init.body)).toMatchObject(target);
+            await backend.getChunk(key, 42, settings);
+            const params = new URL(fetchMock.mock.lastCall[0], 'https://example.org').searchParams;
+            expect(params.get('collectionId')).toBe(target.collectionId);
+            expect(JSON.parse(params.get('filters'))).toEqual(target.filters);
+        });
+
+        it('uses the current search score even if metadata contains an older score', async () => {
+            fetchMock.mockResolvedValueOnce(mockFetchResponse({
+                results: [{ hash: 42, text: 'current', score: 0, metadata: { score: 1, text: 'old', hash: 3 } }],
+            }));
+            const result = await backend.queryCollection('notes', 'text', 1, defaultSettings);
+            expect(result.metadata).toEqual([{ hash: 42, text: 'current', score: 0 }]);
         });
 
         it('should use separate collections in non-multitenancy mode', async () => {
@@ -577,7 +605,7 @@ describe('QdrantBackend', () => {
 
             const callBody = JSON.parse(fetchMock.mock.calls[0][1].body);
             expect(callBody.collectionId).toBe('vh:chat:abc123');
-            expect(callBody.filter).toBeUndefined();
+            expect(callBody.filters).toBeUndefined();
         });
     });
 
@@ -589,6 +617,7 @@ describe('QdrantBackend', () => {
             await backend.insertVectorItems('vh:chat:abc123', sampleItems, settings);
 
             const callBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+            expect(callBody.filters.sourceId).toBe('vh:chat:abc123');
             expect(callBody.items[0].metadata.content_type).toBe('vh:chat:abc123');
         });
 

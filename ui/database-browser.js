@@ -44,6 +44,7 @@ import {
     convertToPNG,
 } from "../core/png-export.js";
 import { escapeHtml } from "../utils/html.js";
+import { qdrantTarget } from '../backends/qdrant.js';
 import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
 import { browserState } from "./database-browser-state.js";
@@ -1113,7 +1114,7 @@ function bindCollectionCardEvents() {
         // Use unified plugin endpoint
         const requestBody = {
           backend: collection.backend || "vectra",
-          collectionId: collection.id,
+          ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
           source: collection.source || "transformers",
           model: collection.model || "",
           limit: 1000, // Get first 1000 chunks

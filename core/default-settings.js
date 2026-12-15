@@ -3,6 +3,7 @@
  */
 
 import { extension_prompt_types } from '../../../../../script.js';
+import { DEFAULT_QUERY_DEPTH } from './constants.js';
 import { getDefaultDecaySettings } from './temporal-decay.js';
 
 export const defaultSettings = {
@@ -52,7 +53,7 @@ export const defaultSettings = {
     candidate_k_max: 500,
     rerank_k: 50,
     final_k: null, // Falls back to top_k for backwards compatibility.
-    query: 2,
+    query: DEFAULT_QUERY_DEPTH,
     chunk_size: 500, // For adaptive strategy only
     score_threshold: 0.25,
 
