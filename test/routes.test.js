@@ -21,7 +21,7 @@ async function call(route, body, extra = {}) {
         status(code) { result.status = code; return res; },
         json(value) { result.body = value; return res; },
     };
-    const req = { body, query: {}, params: {}, user: { directories: { vectors: extra.vectors } }, ...extra.req };
+    const req = { body, path: route.split(' ')[1], query: {}, params: {}, user: { directories: { vectors: extra.vectors } }, ...extra.req };
     let passed = true;
     for (const handler of middleware) {
         passed = false;
@@ -124,4 +124,50 @@ test('insert and text update embed with the prefix and store plain text', async 
 test('fallback keywords drop punctuation, stopwords and repeats and stop at ten', () => {
     assert.deepEqual(extractSearchKeywords("Well, the cat's CAT cat's and an owl."), ['well', "cat's", 'cat', 'owl']);
     assert.equal(extractSearchKeywords(Array.from({ length: 20 }, (_, i) => `word${i}`).join(' ')).length, 10);
+});
+
+test('Vectra retries replace a hash, respect topK and keep edits across requests', async t => {
+    const vectors = await fs.mkdtemp(path.join(os.tmpdir(), 'similharity-index-'));
+    t.after(() => fs.rm(vectors, { recursive: true, force: true }));
+    const target = { backend: 'vectra', collectionId: 'notes' };
+    const items = [
+        { hash: 1, text: 'first', vector: [0, 1] },
+        { hash: 2, text: 'second', vector: [1, 0] },
+    ];
+    await call('POST /chunks/insert', { ...target, items }, { vectors });
+    await call('POST /chunks/insert', {
+        ...target, items: [{ ...items[1], text: 'revised', metadata: { hash: 1, text: 'stale' } }],
+    }, { vectors });
+    const list = await call('POST /chunks/list', target, { vectors });
+    assert.equal(list.body.total, 2);
+    const query = await call('POST /chunks/query', { ...target, queryVector: [1, 0], topK: 1 }, { vectors });
+    assert.equal(query.body.count, 1);
+    assert.equal(query.body.results[0].hash, 2);
+    assert.equal(query.body.results[0].text, 'revised');
+    const req = { params: { hash: '2' } };
+    await call('PATCH /chunks/:hash/metadata', { ...target, metadata: { importance: 0 } }, { vectors, req });
+    const lookup = await call('GET /chunks/:hash', {}, { vectors, req: { ...req, query: target } });
+    assert.equal(lookup.body.chunk.metadata.importance, 0);
+    const deleted = await call('POST /chunks/delete', { ...target, hashes: [1, '1', '2'] }, { vectors });
+    assert.equal(deleted.body.deleted, 2);
+    assert.equal((await call('POST /chunks/list', target, { vectors })).body.total, 0);
+});
+
+test('shared routes accept legacy content_type filters and reject unscoped requests', async t => {
+    const shared = { backend: 'qdrant', collectionId: 'vecthare_multitenancy' };
+    const list = t.mock.method(qdrantBackend, 'listItems', async () => []);
+    const filter = { must: [{ key: 'content_type', match: { value: 'chat:a' } }] };
+    assert.equal((await call('POST /chunks/list', { ...shared, filter })).status, 200);
+    assert.deepEqual(list.mock.calls[0].arguments[1], { sourceId: 'chat:a' });
+    const purge = t.mock.method(qdrantBackend, 'purgeAll', async () => {});
+    assert.equal((await call('POST /chunks/purge', shared)).status, 400);
+    assert.equal((await call('POST /chunks/purge', { ...shared, collectionId: 'qdrant:openai:vecthare_multitenancy' })).status, 400);
+    assert.equal(purge.mock.callCount(), 0);
+    assert.equal((await call('POST /chunks/hybrid-query', { collectionId: shared.collectionId, queryVector: [1, 0] })).status, 400);
+    const req = { params: { hash: '42' }, query: { ...shared, filters: 'broken' } };
+    assert.equal((await call('GET /chunks/:hash', {}, { req })).status, 400);
+    const get = t.mock.method(qdrantBackend, 'getItem', async () => ({ hash: 42 }));
+    req.query.filters = JSON.stringify({ sourceId: 'chat:a' });
+    assert.equal((await call('GET /chunks/:hash', {}, { req })).status, 200);
+    assert.deepEqual(get.mock.calls[0].arguments[2], { sourceId: 'chat:a' });
 });

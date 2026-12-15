@@ -30,6 +30,25 @@
  */
 import { createHash } from 'node:crypto';
 
+export const SHARED_COLLECTION = 'vecthare_multitenancy';
+
+// Early VectHare clients stored the logical ID only in content_type.
+// Use that field for both old and new shared points, even on deletes.
+function tenantConditions(collectionName, filters) {
+    const must = [];
+    if (filters.type) must.push({ key: 'type', match: { value: filters.type } });
+    if (filters.sourceId) {
+        const key = collectionName === SHARED_COLLECTION ? 'content_type' : 'sourceId';
+        must.push({ key, match: { value: filters.sourceId } });
+    }
+    if (filters.embeddingSource) must.push({ key: 'embeddingSource', match: { value: filters.embeddingSource } });
+    return must;
+}
+
+function normalizeHash(hash) {
+    return typeof hash === 'string' && /^-?\d+$/.test(hash) && Number.isSafeInteger(Number(hash)) ? Number(hash) : hash;
+}
+
 export class QdrantBackend {
     constructor() {
         this.baseUrl = null;
@@ -42,27 +61,13 @@ export class QdrantBackend {
         };
     }
 
-    /**
-     * Parse collection name to handle both old (source:id) and new (backend:source:id) formats
-     * @param {string} collectionName - Collection name in format "qdrant:source:id" or "source:id"
-     * @returns {string} - Actual collection name (source:id)
-     */
+    isSharedCollection(name) {
+        return typeof name === 'string' && this._parseCollectionName(name) === SHARED_COLLECTION;
+    }
+
+    /** Strip registry prefixes without truncating IDs such as vh:chat:abc. */
     _parseCollectionName(collectionName) {
-        if (!collectionName) return collectionName;
-
-        // New format: backend:source:id (e.g., "qdrant:bananabread:chat_123")
-        // Old format: source:id (e.g., "bananabread:chat_123")
-        if (collectionName.startsWith('qdrant:')) {
-            // Strip "qdrant:" prefix to get "source:id"
-            return collectionName.substring(7); // 'qdrant:'.length === 7
-        }
-        // Now strip the source prefix if present
-        if (collectionName.indexOf(':') !== -1) {
-            collectionName = collectionName.split(':')[1];
-        }
-
-        // Already in correct format or old format
-        return collectionName;
+        return collectionName?.replace(/^(?:qdrant:)?(?:transformers|openai|cohere|ollama|llamacpp|vllm|koboldcpp|webllm|bananabread|openrouter|electronhub|mistral|nomicai|palm|vertexai|togetherai|extras):/, '');
     }
 
     /**
@@ -271,6 +276,7 @@ export class QdrantBackend {
         const indexConfigs = [
             // TENANT FIELDS (is_tenant: true for optimized multitenancy)
             { field: 'type', schema: { type: 'keyword', is_tenant: true } },
+            { field: 'content_type', schema: 'keyword' },
             { field: 'sourceId', schema: { type: 'keyword', is_tenant: true } },
             // REGULAR KEYWORD FIELDS
             { field: 'embeddingSource', schema: 'keyword' },
@@ -331,9 +337,12 @@ export class QdrantBackend {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
         if (items.length === 0) return;
 
-        // MULTITENANCY: Always use vecthare_main collection
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
+
+        if (mainCollection === SHARED_COLLECTION && !tenantMetadata.sourceId) {
+            throw new Error('Shared Qdrant inserts require a sourceId');
+        }
 
         // Validate all items have vectors
         const missingVectors = items.filter(item => !item.vector || !Array.isArray(item.vector));
@@ -378,7 +387,7 @@ export class QdrantBackend {
         // Point IDs are tenant-aware UUIDs; the original numeric hash remains
         // available in the payload for VectHare's API and filters.
         const points = items.map(item => ({
-            id: this._getPointId(item.hash, tenantMetadata),
+            id: this._getPointId(normalizeHash(item.hash), tenantMetadata),
             vector: item.vector,
             payload: {
                 // ===== SPREAD ADDITIONAL METADATA FIRST (so it can be overridden) =====
@@ -386,7 +395,9 @@ export class QdrantBackend {
 
                 // ===== CORE FIELDS (override metadata) =====
                 text: item.text,
-                hash: typeof item.hash === 'string' ? parseInt(item.hash, 10) : item.hash, // Keep consistent with ID
+                hash: normalizeHash(item.hash),
+                index: item.index ?? item.metadata?.index,
+                ...(mainCollection === SHARED_COLLECTION ? { content_type: tenantMetadata.sourceId } : {}),
 
                 // ===== MULTITENANCY FIELDS (CRITICAL - must not be overwritten) =====
                 type: tenantMetadata.type || 'chat',
@@ -395,19 +406,19 @@ export class QdrantBackend {
                 embeddingModel: tenantMetadata.embeddingModel || '',
 
                 // ===== TIMESTAMPS (for temporal decay) =====
-                timestamp: item.metadata?.timestamp || Date.now(),
+                timestamp: item.metadata?.timestamp ?? Date.now(),
                 messageIndex: item.metadata?.messageIndex,
 
                 // ===== LEGACY VECTHARE FEATURES =====
-                importance: item.importance !== undefined ? item.importance : 100,
-                keywords: item.keywords || item.metadata?.keywords || [],
-                customWeights: item.customWeights || {},
-                disabledKeywords: item.disabledKeywords || [],
-                chunkGroup: item.chunkGroup || null,
-                conditions: item.conditions || null,
-                summary: item.summary || null,
-                isSummaryChunk: item.isSummaryChunk || false,
-                parentHash: item.parentHash || null,
+                importance: item.importance ?? item.metadata?.importance ?? 100,
+                keywords: item.keywords ?? item.metadata?.keywords ?? [],
+                customWeights: item.customWeights ?? item.metadata?.customWeights ?? {},
+                disabledKeywords: item.disabledKeywords ?? item.metadata?.disabledKeywords ?? [],
+                chunkGroup: item.chunkGroup ?? item.metadata?.chunkGroup ?? null,
+                conditions: item.conditions ?? item.metadata?.conditions ?? null,
+                summary: item.summary ?? item.metadata?.summary ?? null,
+                isSummaryChunk: item.isSummaryChunk ?? item.metadata?.isSummaryChunk ?? false,
+                parentHash: item.parentHash ?? item.metadata?.parentHash ?? null,
 
                 // ===== CHAT-SPECIFIC =====
                 speaker: item.metadata?.speaker,
@@ -462,21 +473,7 @@ export class QdrantBackend {
             }
 
             // Build filter conditions
-            const must = [];
-
-            if (filters.type) {
-                must.push({
-                    key: 'type',
-                    match: { value: filters.type }
-                });
-            }
-
-            if (filters.sourceId) {
-                must.push({
-                    key: 'sourceId',
-                    match: { value: filters.sourceId }
-                });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             if (filters.minImportance !== undefined) {
                 must.push({
@@ -510,13 +507,6 @@ export class QdrantBackend {
                 must.push({
                     key: 'chunkGroup.name',
                     match: { value: filters.chunkGroup }
-                });
-            }
-
-            if (filters.embeddingSource) {
-                must.push({
-                    key: 'embeddingSource',
-                    match: { value: filters.embeddingSource }
                 });
             }
 
@@ -593,21 +583,7 @@ export class QdrantBackend {
             console.log(`[Qdrant] Collection ${mainCollection} exists, proceeding with hybrid search`);
 
             // Build base filter conditions
-            const must = [];
-
-            if (filters.type) {
-                must.push({
-                    key: 'type',
-                    match: { value: filters.type }
-                });
-            }
-
-            if (filters.sourceId) {
-                must.push({
-                    key: 'sourceId',
-                    match: { value: filters.sourceId }
-                });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             if (filters.minImportance !== undefined) {
                 must.push({
@@ -641,13 +617,6 @@ export class QdrantBackend {
                 must.push({
                     key: 'chunkGroup.name',
                     match: { value: filters.chunkGroup }
-                });
-            }
-
-            if (filters.embeddingSource) {
-                must.push({
-                    key: 'embeddingSource',
-                    match: { value: filters.embeddingSource }
                 });
             }
 
@@ -879,7 +848,6 @@ export class QdrantBackend {
     async listItems(collectionName, filters = {}, options = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
 
-        // MULTITENANCY: Always use vecthare_main collection
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
 
@@ -892,19 +860,7 @@ export class QdrantBackend {
             }
 
             // Build filter conditions
-            const must = [];
-            if (filters.type) {
-                must.push({
-                    key: 'type',
-                    match: { value: filters.type }
-                });
-            }
-            if (filters.sourceId) {
-                must.push({
-                    key: 'sourceId',
-                    match: { value: filters.sourceId }
-                });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             // Scroll through all points
             const items = [];
@@ -966,19 +922,7 @@ export class QdrantBackend {
             }
 
             // Build filter conditions
-            const must = [];
-            if (filters.type) {
-                must.push({
-                    key: 'type',
-                    match: { value: filters.type }
-                });
-            }
-            if (filters.sourceId) {
-                must.push({
-                    key: 'sourceId',
-                    match: { value: filters.sourceId }
-                });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             // Scroll through all points to get hashes
             const hashes = [];
@@ -1028,11 +972,10 @@ export class QdrantBackend {
         const mainCollection = collectionName;
 
         try {
-            const numericHashes = hashes.map(h => typeof h === 'string' && /^-?\d+$/.test(h) ? Number(h) : h);
-            const must = [{ key: 'hash', match: { any: numericHashes } }];
-            if (filters.type) must.push({ key: 'type', match: { value: filters.type } });
-            if (filters.sourceId) must.push({ key: 'sourceId', match: { value: filters.sourceId } });
-            if (filters.embeddingSource) must.push({ key: 'embeddingSource', match: { value: filters.embeddingSource } });
+            const must = [
+                { key: 'hash', match: { any: hashes.map(normalizeHash) } },
+                ...tenantConditions(mainCollection, filters),
+            ];
 
             await this._request('POST', `/collections/${mainCollection}/points/delete?wait=true`, {
                 filter: { must },
@@ -1069,7 +1012,9 @@ export class QdrantBackend {
             for (const point of points) {
                 const payload = point.payload || {};
                 if (payload.hash === undefined || payload.hash === null) continue;
-                const expectedId = this._getPointId(payload.hash, payload);
+                const tenant = mainCollection === SHARED_COLLECTION && payload.content_type
+                    ? { ...payload, sourceId: payload.content_type } : payload;
+                const expectedId = this._getPointId(payload.hash, tenant);
                 if (String(point.id).toLowerCase() !== expectedId) {
                     legacyPoints.push({ ...point, expectedId });
                 }
@@ -1123,19 +1068,7 @@ export class QdrantBackend {
             }
 
             // Build filter conditions
-            const must = [];
-            if (filters.type) {
-                must.push({
-                    key: 'type',
-                    match: { value: filters.type }
-                });
-            }
-            if (filters.sourceId) {
-                must.push({
-                    key: 'sourceId',
-                    match: { value: filters.sourceId }
-                });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             if (must.length === 0) {
                 console.warn('[Qdrant] No filters provided to purgeCollection - use purgeAll() instead');
@@ -1209,22 +1142,12 @@ export class QdrantBackend {
 
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
-        console.log(mainCollection);
-        // Ensure hash is numeric for consistent matching with stored payload
-        const numericHash = typeof hash === 'string' ? parseInt(hash, 10) : hash;
 
         try {
-            // Build filter to find specific item
             const must = [
-                { key: 'hash', match: { value: numericHash } }
+                { key: 'hash', match: { value: normalizeHash(hash) } },
+                ...tenantConditions(mainCollection, filters),
             ];
-
-            if (filters.type) {
-                must.push({ key: 'type', match: { value: filters.type } });
-            }
-            if (filters.sourceId) {
-                must.push({ key: 'sourceId', match: { value: filters.sourceId } });
-            }
 
             const response = await this._request('POST', `/collections/${mainCollection}/points/scroll`, {
                 filter: { must },
@@ -1240,6 +1163,7 @@ export class QdrantBackend {
 
             const p = points[0];
             return {
+                pointId: p.id,
                 hash: p.payload.hash,
                 text: p.payload.text,
                 vector: p.vector,
@@ -1252,7 +1176,7 @@ export class QdrantBackend {
     }
 
     /**
-     * Update an item (delete and re-insert with new data)
+     * Update an item, retaining the original until the replacement is stored.
      * @param {string} collectionName - Collection name
      * @param {number} hash - Item hash to update
      * @param {object} updates - Updated fields {text?, hash?, vector?, ...metadata}
@@ -1268,56 +1192,37 @@ export class QdrantBackend {
             throw new Error(`Item with hash ${hash} not found`);
         }
 
-        // Delete old item
-        await this.deleteVectors(collectionName, [hash], filters);
-
-        // Merge updates with existing data
-        const newHash = updates.hash || hash;
-        const newItem = {
+        const newHash = normalizeHash(updates.hash ?? existing.hash);
+        const { type, sourceId, embeddingSource, embeddingModel } = existing.metadata;
+        const tenant = { type, sourceId, embeddingSource, embeddingModel, ...filters };
+        const replacement = {
             hash: newHash,
-            text: updates.text || existing.text,
-            vector: updates.vector || existing.vector,
-            metadata: { ...existing.metadata, ...updates },
+            text: updates.text ?? existing.text,
+            vector: updates.vector ?? existing.vector,
+            metadata: { ...existing.metadata, ...updates.metadata },
         };
 
-        // Insert updated item
-        await this.insertVectors(collectionName, [newItem], filters);
-
-        console.log(`[Qdrant] Updated item ${hash} -> ${newHash}`);
-    }
-
-    /**
-     * Update item metadata only (no re-embedding needed)
-     * @param {string} collectionName - Collection name
-     * @param {number} hash - Item hash to update
-     * @param {object} metadata - New metadata fields to merge
-     * @param {object} filters - Multitenancy filters {type, sourceId}
-     * @returns {Promise<void>}
-     */
-    async updateItemMetadata(collectionName, hash, metadata, filters = {}) {
-        if (!this.baseUrl) throw new Error('Qdrant not initialized');
-
-        // Get existing item (need the vector)
-        const existing = await this.getItem(collectionName, hash, filters);
-        if (!existing) {
-            throw new Error(`Item with hash ${hash} not found`);
+        // Keep legacy point IDs on same-hash edits so they cannot create
+        // duplicates before the user runs the optional point ID migration.
+        if (newHash === existing.hash) {
+            const payload = { ...replacement.metadata, text: replacement.text, hash: existing.hash };
+            for (const key of ['type', 'sourceId', 'content_type', 'embeddingSource', 'embeddingModel']) {
+                payload[key] = existing.metadata[key];
+            }
+            await this._request('PUT', `/collections/${this._parseCollectionName(collectionName)}/points?wait=true`, {
+                points: [{ id: existing.pointId, vector: replacement.vector, payload }],
+            });
+            return;
         }
 
-        // Delete old item
-        await this.deleteVectors(collectionName, [hash], filters);
+        // A failed embedding or upsert must leave the original point intact.
+        await this.insertVectors(collectionName, [replacement], tenant);
+        await this.deleteVectors(collectionName, [existing.hash], tenant);
+    }
 
-        // Create updated item with same text/vector but new metadata
-        const updatedItem = {
-            hash: hash,
-            text: existing.text,
-            vector: existing.vector,
-            metadata: { ...existing.metadata, ...metadata },
-        };
-
-        // Insert updated item
-        await this.insertVectors(collectionName, [updatedItem], filters);
-
-        console.log(`[Qdrant] Updated metadata for item ${hash}`);
+    /** Update metadata without changing the stored text, vector or tenant. */
+    async updateItemMetadata(collectionName, hash, metadata, filters = {}) {
+        await this.updateItem(collectionName, hash, { metadata }, filters);
     }
 
     /**
@@ -1432,13 +1337,7 @@ export class QdrantBackend {
             }));
 
             // Also add type/sourceId filters as must conditions
-            const must = [];
-            if (filters.type) {
-                must.push({ key: 'type', match: { value: filters.type } });
-            }
-            if (filters.sourceId) {
-                must.push({ key: 'sourceId', match: { value: filters.sourceId } });
-            }
+            const must = tenantConditions(mainCollection, filters);
 
             const filter = { should };
             if (must.length > 0) {

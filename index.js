@@ -15,7 +15,7 @@ import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import sanitize from 'sanitize-filename';
 import vectra from 'vectra';
-import qdrantBackend from './qdrant-backend.js';
+import qdrantBackend, { SHARED_COLLECTION } from './qdrant-backend.js';
 
 const pluginName = 'similharity';
 const pluginVersion = '3.2.1';
@@ -45,6 +45,19 @@ export async function init(router) {
         const backend = req.body?.backend ?? req.query?.backend;
         if (backend !== undefined && !SUPPORTED_BACKENDS.has(backend)) {
             return res.status(400).json({ error: `Unsupported backend: ${backend}. Use vectra or qdrant.` });
+        }
+        // A shared request must never become an unfiltered operation. Older
+        // clients supplied a raw Qdrant filter or only the insert metadata.
+        const body = req.body;
+        if (qdrantBackend.isSharedCollection(body?.collectionId) && (backend === 'qdrant' || req.path === '/chunks/hybrid-query')) {
+            const legacyFilter = Array.isArray(body.filter?.must)
+                ? body.filter.must.find(condition => condition?.key === 'content_type') : null;
+            const sourceId = body.filters?.sourceId ?? legacyFilter?.match?.value ?? body.items?.[0]?.metadata?.content_type;
+            if (typeof sourceId !== 'string' || !sourceId.trim()
+                || (Array.isArray(body.items) && body.items.some(item => item?.metadata?.content_type && item.metadata.content_type !== sourceId))) {
+                return res.status(400).json({ error: 'Shared Qdrant requests require one logical collection ID' });
+            }
+            body.filters = { ...body.filters, sourceId };
         }
         next();
     });
@@ -118,15 +131,22 @@ export async function init(router) {
                             });
                         }
 
+                        // Vectra generates a UUID when no ID is supplied. Replace
+                        // existing hashes in one update so retries are idempotent.
+                        const byHash = new Map(itemsWithVectors.map(item => [String(item.hash), item]));
+                        const existing = await store.listItems();
                         await store.beginUpdate();
-                        for (const item of itemsWithVectors) {
+                        for (const item of existing) {
+                            if (byHash.has(String(item.metadata.hash))) await store.deleteItem(item.id);
+                        }
+                        for (const item of byHash.values()) {
                             await store.upsertItem({
                                 vector: item.vector,
                                 metadata: {
+                                    ...item.metadata,
                                     hash: item.hash,
                                     text: item.text,
-                                    index: item.index,
-                                    ...item.metadata
+                                    index: item.index ?? item.metadata?.index,
                                 }
                             });
                         }
@@ -143,12 +163,11 @@ export async function init(router) {
                         const newVector = await getEmbeddingForSource(source, newText, model, directories, req);
                         const newHash = getStringHash(newText);
 
-                        // Delete old item
-                        await store.deleteItem(item.id);
-
-                        // Insert updated item
+                        // Recompute Vectra's cached vector norm in the same update.
                         await store.beginUpdate();
+                        await store.deleteItem(item.id);
                         await store.upsertItem({
+                            id: item.id,
                             vector: newVector,
                             metadata: {
                                 ...item.metadata,
@@ -167,11 +186,9 @@ export async function init(router) {
                         const item = items.find(i => i.metadata.hash == hash);
                         if (!item) throw new Error('Chunk not found');
 
-                        // Delete and re-insert with same vector but updated metadata
-                        await store.deleteItem(item.id);
-
                         await store.beginUpdate();
                         await store.upsertItem({
+                            id: item.id,
                             vector: item.vector,
                             metadata: {
                                 ...item.metadata,
@@ -189,20 +206,18 @@ export async function init(router) {
                         const store = await getIndex(directories, collectionId, source, model);
                         const items = await store.listItems();
 
-                        let deleted = 0;
-                        for (const hash of hashes) {
-                            const item = items.find(i => i.metadata.hash == hash);
-                            if (item) {
-                                await store.deleteItem(item.id);
-                                deleted++;
-                            }
-                        }
-                        return deleted;
+                        const requested = new Set(hashes.map(String));
+                        const matches = items.filter(item => requested.has(String(item.metadata.hash)));
+                        if (!matches.length) return 0;
+                        await store.beginUpdate();
+                        for (const item of matches) await store.deleteItem(item.id);
+                        await store.endUpdate();
+                        return matches.length;
                     },
 
                     query: async (collectionId, queryVector, topK, threshold, source, model, directories, options = {}) => {
                         const store = await getIndex(directories, collectionId, source, model);
-                        const results = await store.queryItems(queryVector, topK);
+                        const results = await store.queryItems(queryVector, '', topK);
                         return results
                             .filter(r => r.score >= threshold)
                             .map(r => ({
@@ -885,9 +900,13 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             if (req.query.filters) {
                 try {
                     filters = JSON.parse(req.query.filters);
-                } catch (e) {
-                    console.warn(`[${pluginName}] Invalid filters JSON:`, req.query.filters);
+                } catch {
+                    return res.status(400).json({ error: 'Invalid filters JSON' });
                 }
+            }
+            if (backend === 'qdrant' && qdrantBackend.isSharedCollection(collectionId)
+                && (typeof filters?.sourceId !== 'string' || !filters.sourceId.trim())) {
+                return res.status(400).json({ error: 'Shared Qdrant lookup requires a logical collection ID' });
             }
 
             if (!collectionId) {
@@ -928,8 +947,8 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             if (!collectionId) {
                 return res.status(400).json({ error: 'collectionId is required' });
             }
-            if (!items || !Array.isArray(items)) {
-                return res.status(400).json({ error: 'items array is required' });
+            if (!Array.isArray(items) || items.some(item => item?.hash == null || typeof item.text !== 'string')) {
+                return res.status(400).json({ error: 'items array with hash and text is required' });
             }
 
             const handler = await getBackendHandler(backend);
@@ -1539,12 +1558,26 @@ async function scanAllSourcesForCollections(vectorsPath) {
             if (qdrantBackend.baseUrl) {
                 const healthy = await qdrantBackend.healthCheck();
                 if (healthy) {
-                    // List items from vecthare_main collection
                     const collections = await qdrantBackend.getCollections();
 
                     for (const collectionName of collections) {
                         const items = await qdrantBackend.listItems(collectionName, {});
                         console.log('Discovered Qdrant Collection:', collectionName + " " + items.length + " items");
+
+                        if (collectionName === SHARED_COLLECTION) {
+                            const tenants = new Map();
+                            for (const { metadata } of items) {
+                                const id = metadata?.content_type;
+                                if (!id) continue;
+                                if (!tenants.has(id)) tenants.set(id, {
+                                    id, backend: 'qdrant', multitenancy: true, chunkCount: 0, modelCount: 1,
+                                    source: metadata.embeddingSource || 'transformers', model: metadata.embeddingModel || '',
+                                });
+                                tenants.get(id).chunkCount++;
+                            }
+                            allCollections.push(...tenants.values());
+                            continue;
+                        }
 
                         // Extract source from collection name (format: "source:id" or "backend:source:id")
                         let source = 'unknown';
@@ -1552,7 +1585,7 @@ async function scanAllSourcesForCollections(vectorsPath) {
                         if (parts.length === 2) {
                             // Format: "source:id"
                             source = parts[0];
-                        } else if (parts.length === 3) {
+                        } else if (parts.length >= 3 && parts[0] === 'qdrant') {
                             // Format: "backend:source:id"
                             source = parts[1];
                         } else if (items.length > 0 && items[0].metadata?.embeddingSource) {
@@ -1560,7 +1593,7 @@ async function scanAllSourcesForCollections(vectorsPath) {
                             source = items[0].metadata.embeddingSource;
                         }
 
-                         allCollections.push({
+                        allCollections.push({
                             id: collectionName,
                             source: source,
                             backend: 'qdrant',

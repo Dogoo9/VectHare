@@ -236,11 +236,13 @@ Opens the collection folder in file explorer (platform-specific).
 
 ## Qdrant Backend
 
-**Multitenancy Support:** Qdrant uses a single collection with payload filters to separate data from different sources (chat/character/global).
+By default, VectHare creates separate Qdrant collections. With multitenancy enabled, the extension sends `collectionId` set to `vecthare_multitenancy` and the logical collection ID in `filters.sourceId`. The plugin matches the stored `content_type` so older points remain searchable. Use the same filter for listing, searching, editing, deleting and purging. For a single chunk lookup, JSON-encode `filters` in the query string.
+
+Update the extension and plugin together. Older versions could overwrite points with identical hashes in different logical collections. Re-index missing content from the original source if needed.
 
 ### Migrate Legacy Point IDs
 
-Version 3.3 uses tenant-aware Qdrant point IDs. Preview migration of points
+Similharity uses tenant-aware Qdrant point IDs. Preview migration of points
 created by older releases:
 
 ```http
