@@ -24,6 +24,7 @@ export const VH_PREFIX = 'vh';
 /** All known collection prefixes for backwards compatibility */
 export const COLLECTION_PREFIXES = {
     // VectHare formats
+    SUMMARY_INDEX: 'summaryception_idx_v1_',
     VECTHARE_CHAT: 'vecthare_chat_',
     VECTHARE_LOREBOOK: 'vecthare_lorebook_',
     VECTHARE_CHARACTER: 'vecthare_character_',

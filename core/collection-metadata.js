@@ -11,7 +11,7 @@
 
 import { extension_settings } from '../../../../extensions.js';
 import { saveSettingsDebounced } from '../../../../../script.js';
-import { parseRegistryKey } from './collection-ids.js';
+import { COLLECTION_PREFIXES, parseRegistryKey } from './collection-ids.js';
 import { storedCollectionKey } from './collection-runtime.js';
 import { matchesTextPattern } from './plain-text-matcher.js';
 import { logger } from '../utils/logger.js';
@@ -349,6 +349,9 @@ export function setCollectionEnabled(collectionId, enabled) {
  * @returns {boolean} Whether collection is enabled (default: true)
  */
 export function isCollectionEnabled(collectionId) {
+    // Private ranking indexes must never enter normal lore / multi-chat retrieval,
+    // even if auto-discovered after a settings reset.
+    if (parseRegistryKey(collectionId).collectionId.startsWith(COLLECTION_PREFIXES.SUMMARY_INDEX)) return false;
     const meta = getCollectionMeta(collectionId);
     return meta.enabled !== false && (!meta.importState || meta.importState.status === "ready") && (!meta.migration || ["ready", "active"].includes(meta.migration.status));
 }

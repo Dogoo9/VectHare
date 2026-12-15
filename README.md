@@ -12,6 +12,12 @@ This is forked from Coneja-Chibi/Vecthare since it is missing fixes.
 
 VectHare is an **advanced Retrieval-Augmented Generation (RAG) system** for SillyTavern that transforms how your AI characters recall and use past events. Instead of traditional memory tokens, VectHare vectorizes your chat history and intelligently retrieves relevant context when generating responses.
 
+### Optional Summaryception integration
+
+With the matching [Summaryception fork](https://github.com/Dogoo9/Extension-Summaryception), configure an embedding provider and backend here, then choose **Summaryception → Injection → VectHare semantic recall → Enable and sync** for the active bank. This sends active summaries and subsequent search queries to the configured provider. It is off by default.
+
+VectHare maintains a separate index for each chat, bank and provider configuration. The `summaryception_idx_v1_` collections stay disabled for ordinary lore injection. Summaryception receives ranked IDs, verifies them against current memory, and selects summaries within its own prompt budget. Original-message recall is independent. Repeated syncs only embed missing or changed summaries. Remove the index from Summaryception before changing providers or uninstalling to clean up the stored copy.
+
 ### The Problem It Solves
 
 - 😩 Your character forgets important story details from 50 messages ago

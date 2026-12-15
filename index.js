@@ -25,6 +25,7 @@ import { debounce_timeout } from '../../../constants.js';
 // VectHare modules - Core
 import { synchronizeChat, rearrangeChat, vectorizeAll } from './core/chat-vectorization.js';
 import { purgeDeletedChatCollections, tagOpenChatCollections } from './core/chat-cleanup.js';
+import { openSummaryIndex } from './core/summary-index.js';
 import { defaultSettings } from './core/default-settings.js';
 import { migrateOldEnabledKeys } from './core/collection-metadata.js';
 import { clearCollectionRegistry, discoverExistingCollections } from './core/collection-loader.js';
@@ -169,6 +170,9 @@ jQuery(async () => {
     if (migrationResult.migrated > 0) {
         logger.debug(`VectHare: Migrated ${migrationResult.migrated} old collection enabled keys`);
     }
+
+    // Optional, runtime-only bridge. Consumers never receive settings or credentials.
+    window.VectHareSummaryIndex = { open: bankKey => openSummaryIndex(settings, bankKey) };
 
     // Render UI
     renderSettings('extensions_settings2', settings, {
