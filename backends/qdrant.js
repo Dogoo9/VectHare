@@ -8,18 +8,23 @@
  *   one Qdrant collection per VectHare collection.
  * MULTITENANCY MODE (qdrant_multitenancy = true):
  *   one shared "vecthare_multitenancy" collection; every point carries a
- *   content_type payload field and list/insert/delete/query requests filter
- *   on it. Purge, single-chunk, stats and update requests still address the
- *   per-collection name, as they always have.
+ *   content_type payload field. Every operation uses the logical collection
+ *   ID as the plugin's sourceId filter, including edits and purges.
  * ============================================================================
  */
 
 import { SimilharityBackend, pluginRequest } from './similharity-backend.js';
+import { stripRegistryPrefix } from '../core/collection-ids.js';
 import { logger } from '../utils/logger.js';
 
 const MULTITENANCY_COLLECTION = 'vecthare_multitenancy';
-/** Operations that are tenant-filtered in multitenancy mode. */
-const TENANT_OPS = new Set(['list', 'insert', 'delete', 'query', 'hybrid']);
+export function qdrantTarget(collectionId, settings) {
+    const id = stripRegistryPrefix(collectionId);
+    if (!settings.qdrant_multitenancy) return { collectionId: id };
+    if (!id) throw new Error('A logical collection ID is required for shared Qdrant storage.');
+    return { collectionId: MULTITENANCY_COLLECTION, filters: { sourceId: id } };
+}
+
 /** Qdrant rejects payloads over 32MB; 100 items stays well below that. */
 const INSERT_BATCH_SIZE = 100;
 
@@ -51,14 +56,8 @@ export class QdrantBackend extends SimilharityBackend {
         logger.debug('VectHare: Using Qdrant backend (production-grade vector search)');
     }
 
-    _target(collectionId, settings, op) {
-        const id = this._stripRegistryPrefix(collectionId);
-        if (!settings.qdrant_multitenancy || !TENANT_OPS.has(op)) return { collectionId: id };
-        if (op === 'insert') return { collectionId: MULTITENANCY_COLLECTION };
-        return {
-            collectionId: MULTITENANCY_COLLECTION,
-            filter: { must: [{ key: 'content_type', match: { value: id } }] },
-        };
+    _target(collectionId, settings) {
+        return qdrantTarget(collectionId, settings);
     }
 
     _mapItem(item, settings, collectionId) {

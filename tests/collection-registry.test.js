@@ -16,7 +16,7 @@ vi.mock('../core/providers.js', () => ({ getModelField: () => null }));
 
 import { extension_settings } from '../core/../../../../extensions.js';
 import {
-    cleanupCollectionRegistry, getCollectionRegistry, registerCollection,
+    cleanupCollectionRegistry, discoverExistingCollections, getCollectionRegistry, registerCollection,
 } from '../core/collection-loader.js';
 import { QdrantBackend } from '../backends/qdrant.js';
 
@@ -45,6 +45,23 @@ describe('collection registry identity after editing', () => {
             { hash: 1, text: 'Entry', index: 0 },
         ], { source: 'openai' });
         expect(getCollectionRegistry()).toEqual(['qdrant:openai:notes']);
+    });
+
+    it('discovers the logical Qdrant collections for the selected storage layout', async () => {
+        const collections = [
+            { backend: 'qdrant', source: 'openai', id: 'separate' },
+            { backend: 'qdrant', source: 'openai', id: 'shared', multitenancy: true },
+            { backend: 'vectra', source: 'transformers', id: 'notes' },
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true, json: async () => ({ status: 'ok', success: true, collections }),
+        })));
+        expect(await discoverExistingCollections({ qdrant_multitenancy: true })).toEqual([
+            'qdrant:openai:shared', 'vectra:transformers:notes',
+        ]);
+        expect(await discoverExistingCollections({ qdrant_multitenancy: false })).toEqual([
+            'qdrant:openai:separate', 'vectra:transformers:notes',
+        ]);
     });
 
     it('reuses a unique namespaced collection for bare and legacy registrations', () => {

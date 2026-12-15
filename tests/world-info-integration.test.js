@@ -55,7 +55,8 @@ vi.mock('../core/collection-ids.js', () => ({
     buildLorebookCollectionId: vi.fn((name, scope) => `lorebook_${scope}_${name}`),
 }));
 
-vi.mock('../core/constants.js', () => ({
+vi.mock('../core/constants.js', async importOriginal => ({
+    ...await importOriginal(),
     EXTENSION_PROMPT_TAG: 'vecthare_world_info',
 }));
 
@@ -883,6 +884,20 @@ describe('applySemanticEntriesToPrompt', () => {
             3,
             false
         );
+    });
+
+    it('respects zero threshold and insertion depth, and searches recent messages in order', async () => {
+        const settings = {
+            enabled_world_info: true, world_info_threshold: 0, world_info_query_depth: 2,
+            depth: 0, query: 75, vecthare_collection_registry: ['lorebook_global_test'],
+        };
+        queryCollection.mockResolvedValue({
+            hashes: [1], metadata: [{ uid: 'weak', text: 'Low score', score: 0.1 }],
+        });
+        await applySemanticEntriesToPrompt([{ mes: 'old' }, { mes: 'first' }, { mes: 'second' }], settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_test', 'first\nsecond', 3, settings);
+        expect(buildSearchContext.mock.lastCall[1]).toBe(75);
+        expect(setExtensionPrompt).toHaveBeenLastCalledWith('vecthare_world_info', 'Low score', 0, 0, false);
     });
 
     it('should filter out system messages', async () => {

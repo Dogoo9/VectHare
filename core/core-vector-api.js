@@ -55,6 +55,7 @@ import {
     RETRY_MAX_DELAY_MS,
     RETRY_BACKOFF_MULTIPLIER,
 } from './constants.js';
+import { qdrantTarget } from '../backends/qdrant.js';
 import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
 
@@ -608,7 +609,7 @@ async function getSavedHashesResolved(collectionId, settings, includeMetadata = 
         const backendName = routed.vector_backend || 'standard';
         const response = await pluginRequest('/chunks/list', { body: {
                 backend: backendName === 'standard' ? 'vectra' : backendName,
-                collectionId: collectionId,
+                ...(backendName === 'qdrant' ? qdrantTarget(collectionId, routed) : { collectionId }),
                 source: routed.source || 'transformers',
                 model: routed.model || '',
                 limit: 10000

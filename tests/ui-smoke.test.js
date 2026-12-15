@@ -88,6 +88,25 @@ describe('UI smoke test', () => {
         expect(errors).toEqual([]);
     });
 
+    it('keeps the depth slider, saved value and label in sync above 20', async () => {
+        const { renderSettings } = await import('../ui/ui-manager.js');
+        const { extension_settings } = await import('../../../../extensions.js');
+        const settings = { ...baseSettings(), query: 72 };
+        renderSettings('extensions_settings2', settings, {});
+        const slider = $('#vecthare_query_depth');
+        expect(slider.attr('max')).toBe('100');
+        expect(slider.val()).toBe('72');
+        expect($('#vecthare_query_depth_value').text()).toBe('72');
+        slider.val(100).trigger('input');
+        expect(extension_settings.vecthare.query).toBe(100);
+        const { checkInsertQueryCounts } = await import('../diagnostics/configuration.js');
+        expect(checkInsertQueryCounts(extension_settings.vecthare).status).toBe('pass');
+        expect(checkInsertQueryCounts({ ...settings, query: 101 }).status).toBe('fail');
+        expect($('#vecthare_query_depth_value').text()).toBe('100');
+        expect(document.querySelectorAll('#vecthare_topk')).toHaveLength(1);
+        expect(document.querySelectorAll('#vecthare_topk_value')).toHaveLength(1);
+    });
+
     it('opens the diagnostics modal', async () => {
         const { renderSettings } = await import('../ui/ui-manager.js');
         const { openDiagnosticsModal } = await import('../ui/diagnostics-modal.js');

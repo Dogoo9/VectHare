@@ -24,6 +24,7 @@ import { doesChatHaveVectors } from '../core/collection-loader.js';
 import { getChunkingStrategies } from '../core/content-types.js';
 import { bindAlternativeEndpointControls } from './endpoint-presets.js';
 import { configureLogger, logger } from '../utils/logger.js';
+import { normalizeQueryDepth } from '../core/constants.js';
 import { getSettingsHtml } from './settings-template.js';
 import { applySettingsSnapshot } from './settings-store.js';
 import { initializeDiagnosticsModal } from './diagnostics-modal.js';
@@ -743,18 +744,18 @@ function bindSettingsEvents(settings, callbacks) {
             });
     }
 
-    // Query depth (how many recent messages to include in search query)
+    // Query depth limits the context available to activation rules.
+    settings.query = normalizeQueryDepth(settings.query);
     $('#vecthare_query_depth')
-        .val(settings.query || 2)
+        .val(settings.query)
         .on('input', function() {
-            const value = parseInt($(this).val());
-            const safeValue = isNaN(value) ? 2 : value;
+            const safeValue = normalizeQueryDepth(this.value);
             $('#vecthare_query_depth_value').text(safeValue);
             settings.query = safeValue;
             applySettingsSnapshot(settings);
             saveSettingsDebounced();
         });
-    $('#vecthare_query_depth_value').text(settings.query || 2);
+    $('#vecthare_query_depth_value').text(settings.query);
 
     // Top K - number of results retrieved per collection (top-K)
     $('#vecthare_topk')

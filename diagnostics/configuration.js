@@ -10,6 +10,7 @@
  */
 
 import { getCurrentChatId, chat_metadata } from '../../../../../script.js';
+import { DEFAULT_QUERY_DEPTH, MAX_QUERY_DEPTH } from '../core/constants.js';
 import { getSavedHashes } from '../core/core-vector-api.js';
 import { getChatCollectionId, getChatUUID, parseCollectionId } from '../core/chat-vectorization.js';
 import { VALID_EMOTIONS, VALID_GENERATION_TYPES, validateConditionRule } from '../core/conditional-activation.js';
@@ -163,24 +164,24 @@ export function checkScoreThreshold(settings) {
  * Check: Insert and query counts
  */
 export function checkInsertQueryCounts(settings) {
-    const insert = settings.insert;
-    const query = settings.query;
+    const insert = settings.top_k ?? settings.insert ?? 3;
+    const query = Number(settings.query ?? DEFAULT_QUERY_DEPTH);
 
-    if (insert < 1 || query < 1) {
+    if (insert < 1 || !Number.isInteger(query) || query < 1 || query > MAX_QUERY_DEPTH) {
         return {
             name: 'Insert/Query Counts',
             status: 'fail',
-            message: `Invalid counts (insert: ${insert}, query: ${query}). Must be >= 1`,
+            message: `Use at least one entry and a query depth of 1–${MAX_QUERY_DEPTH} messages.`,
             fixable: true,
             fixAction: 'fix_counts'
         };
     }
 
-    if (insert > 20 || query > 20) {
+    if (insert > 20) {
         return {
             name: 'Insert/Query Counts',
             status: 'warning',
-            message: `High counts (insert: ${insert}, query: ${query}). May use too much context`
+            message: `Injecting up to ${insert} entries may use too much context`
         };
     }
 

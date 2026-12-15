@@ -3,6 +3,7 @@
  */
 
 import { extension_settings } from '../../../../extensions.js';
+import { normalizeQueryDepth, DEFAULT_QUERY_DEPTH } from '../core/constants.js';
 import { getModelField } from '../core/providers.js';
 import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
@@ -537,8 +538,8 @@ ${isFiltered ? `🔍 Filter: ${filterNames[filter]} (${filteredCount} of ${total
   Embedding Source:  ${source}
   Model:             ${model}${providerUrl !== 'n/a' ? `\n  Provider URL:      ${providerUrl}` : ''}${qdrantUrl ? `\n  Qdrant URL:        ${qdrantUrl}` : ''}
   Chunk Size:        ${settings.chunk_size || 500} chars (adaptive only)
-  Score Threshold:   ${settings.score_threshold || 0.5}
-  Query Depth:       ${settings.query || 3}
+  Score Threshold:   ${settings.score_threshold ?? 0.25}
+  Query Depth:       ${normalizeQueryDepth(settings.query)}
   Chat Auto-Sync:    ${settings.enabled_chats ? 'enabled' : 'disabled'}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -703,19 +704,16 @@ function handleDiagnosticFix(action, silent = false) {
             break;
 
         case 'fix_threshold':
-            $('#vecthare_score_threshold').val(0.25).trigger('change');
+            $('#vecthare_score_threshold').val(0.25).trigger('input');
             if (!silent) toastr.success('Score threshold reset to 0.25');
             break;
 
         case 'fix_counts':
-            if (settings.insert < 1) {
-                $('#vecthare_insert').val(3).trigger('change');
-            }
             if ((settings.top_k ?? settings.insert) < 1) {
-                $('#vecthare_topk').val(3).trigger('change');
+                $('#vecthare_topk').val(3).trigger('input');
             }
-            if (settings.query < 1) {
-                $('#vecthare_query').val(2).trigger('change');
+            if (Number(settings.query) !== normalizeQueryDepth(settings.query)) {
+                $('#vecthare_query_depth').val(DEFAULT_QUERY_DEPTH).trigger('input');
             }
             if (!silent) toastr.success('Insert/Query counts fixed');
             break;

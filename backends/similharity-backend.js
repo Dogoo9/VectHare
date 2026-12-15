@@ -54,7 +54,7 @@ export function modelFromSettings(settings) {
 export function formatResults(rows = []) {
     return {
         hashes: rows.map(r => r.hash),
-        metadata: rows.map(r => ({ hash: r.hash, text: r.text, score: r.score, ...r.metadata })),
+        metadata: rows.map(r => ({ ...r.metadata, hash: r.hash, text: r.text, score: r.score })),
     };
 }
 
@@ -247,9 +247,9 @@ export class SimilharityBackend extends VectorBackend {
     }
 
     async getChunk(collectionId, hash, settings) {
-        const { backend, collectionId: targetId, source, model } = this._body(collectionId, settings, 'chunk');
+        const { backend, collectionId: targetId, source, model, filters } = this._body(collectionId, settings, 'chunk');
         const response = await pluginRequest(`/chunks/${encodeURIComponent(hash)}`, {
-            query: { backend, collectionId: targetId, source, model },
+            query: { backend, collectionId: targetId, source, model, ...(filters && { filters: JSON.stringify(filters) }) },
         });
         if (response.status === 404) return null;
         await this._throwIfFailed(response, `get chunk ${hash} from ${collectionId}`);
@@ -314,17 +314,17 @@ export class SimilharityBackend extends VectorBackend {
                 return {
                     hashes: rows.map(r => r.hash),
                     metadata: rows.map(r => ({
+                        ...r.metadata,
                         hash: r.hash,
                         text: r.text,
                         score: r.score,
-                        vectorScore: r.vectorScore || r.debug?.vectorScore,
-                        textScore: r.textScore || r.debug?.keywordScore,
+                        vectorScore: r.vectorScore ?? r.debug?.vectorScore,
+                        textScore: r.textScore ?? r.debug?.keywordScore,
                         fusionMethod: r.debug?.fusionMethod || fusionMethod,
                         hybridSearch: true,
                         vectorRank: r.debug?.vectorRank,
                         keywordRank: r.debug?.keywordRank,
                         matchedKeywords: r.debug?.matchedKeywords,
-                        ...r.metadata,
                     })),
                 };
             }

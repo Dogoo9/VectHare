@@ -2,6 +2,7 @@
  * Activation editor: per-collection triggers, conditions, temporal weighting and locks.
  */
 
+import { MAX_QUERY_DEPTH, normalizeQueryDepth } from "../core/constants.js";
 import { getCurrentChatId, eventSource, event_types } from "../../../../../script.js";
 import {
     getCollectionConditions,
@@ -278,7 +279,7 @@ function createActivationEditorModal() {
                             </div>
                             <div class="vecthare-option-row">
                                 <label>Scan depth:</label>
-                                <input type="number" id="vecthare_trigger_scan_depth" min="1" max="20" value="5">
+                                <input type="number" id="vecthare_trigger_scan_depth" min="1" max="${MAX_QUERY_DEPTH}" value="5">
                                 <small>recent messages</small>
                             </div>
                             <div class="vecthare-option-row">
@@ -800,7 +801,7 @@ function saveActivation() {
     exclusiveScope: $("#vecthare_exclusive_scope").val() || "lorebook",
     triggers: triggers,
     triggerMatchMode: $("#vecthare_trigger_match_mode").val(),
-    triggerScanDepth: parseInt($("#vecthare_trigger_scan_depth").val()) || 5,
+    triggerScanDepth: normalizeQueryDepth($("#vecthare_trigger_scan_depth").val(), 5),
     triggerCaseSensitive: $("#vecthare_trigger_case_sensitive").prop("checked"),
     temporalDecay: temporalDecay,
     context: contextPrompt,
@@ -915,7 +916,7 @@ function renderConditionSettings(rule, index) {
                         <div class="vecthare-option-row">
                             <label>Scan depth:</label>
                             <input type="number" data-field="scanDepth" data-rule-index="${index}"
-                                   min="1" max="100" value="${settings.scanDepth || 10}">
+                                   min="1" max="${MAX_QUERY_DEPTH}" value="${settings.scanDepth || 10}">
                             <small>messages</small>
                         </div>
                         <div class="vecthare-option-row">
@@ -1141,7 +1142,9 @@ function bindConditionRuleEvents() {
       }
 
       // Handle numbers
-      if (["count", "probability", "scanDepth"].includes(field)) {
+      if (field === "scanDepth") {
+        value = normalizeQueryDepth(value, 10);
+      } else if (["count", "probability"].includes(field)) {
         value = parseInt(value) || 0;
       }
 

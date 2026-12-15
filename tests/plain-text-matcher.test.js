@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { matchesTextPattern } from '../core/plain-text-matcher.js';
-import { evaluateConditionRule } from '../core/conditional-activation.js';
+import { buildSearchContext, evaluateConditionRule } from '../core/conditional-activation.js';
 
 describe('shared plain-text matcher', () => {
     it.each([
@@ -58,4 +58,20 @@ describe('pattern conditions use the shared matcher', () => {
         expect(evaluateConditionRule({ type: 'pattern', settings: { patterns: ['art'], plainMatchMode: 'substring' } }, context)).toBe(true);
         expect(evaluateConditionRule({ type: 'pattern', settings: { patterns: ['/PARTY/i'] } }, context)).toBe(true);
     });
+});
+
+it('keeps roles aligned with long pattern windows and excludes system messages from role filters', () => {
+    const chat = [
+        { mes: 'outside', is_user: true }, { mes: 'lantern', is_user: true },
+        { mes: 'system', is_system: true }, ...Array.from({ length: 98 }, () => ({ mes: 'reply' })),
+    ];
+    const context = buildSearchContext(chat, 100);
+    const matches = (pattern, searchIn) => evaluateConditionRule({
+        type: 'pattern', settings: { patterns: [pattern], scanDepth: 100, searchIn },
+    }, context);
+    expect(matches('outside', 'user')).toBe(false);
+    expect(matches('lantern', 'user')).toBe(true);
+    expect(matches('lantern', 'assistant')).toBe(false);
+    expect(matches('system', 'assistant')).toBe(false);
+    expect(matches('reply', 'assistant')).toBe(true);
 });
