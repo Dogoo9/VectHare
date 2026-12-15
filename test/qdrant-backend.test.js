@@ -94,3 +94,79 @@ test('hybrid fusion uses the client text weight', async () => {
     });
     assert.ok(Math.abs(result.score - (0.7 * 0.5 + 0.3)) < 1e-9);
 });
+
+test('collection names keep the entire logical ID', () => {
+    const backend = new QdrantBackend();
+    for (const prefix of ['', 'openai:', 'qdrant:openai:']) {
+        assert.equal(backend._parseCollectionName(prefix + 'vh:chat:one'), 'vh:chat:one');
+        assert.equal(backend._parseCollectionName(prefix + 'vh:chat:two'), 'vh:chat:two');
+    }
+});
+
+test('shared inserts preserve nested metadata and every operation scopes by content_type', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://qdrant.test';
+    const name = 'vecthare_multitenancy';
+    const requests = [];
+    backend._request = async (method, endpoint, body) => {
+        if (endpoint === '/collections') return { result: { collections: [{ name }] } };
+        if (method === 'GET') return { result: {} };
+        requests.push({ endpoint, body });
+        return { result: endpoint.endsWith('/search') ? [] : { points: [] } };
+    };
+    const item = {
+        hash: 42, text: 'same text', index: 0, vector: [1, 0],
+        metadata: { importance: 0, isSummaryChunk: true, parentHash: 0, conditions: { enabled: true } },
+    };
+    const tenant = { sourceId: 'first' };
+    await backend.insertVectors(name, [item], tenant);
+    await backend.insertVectors(name, [item], { sourceId: 'second' });
+    const [first, second] = requests.splice(0).map(request => request.body.points[0]);
+    assert.notEqual(first.id, second.id);
+    assert.equal(first.payload.content_type, 'first');
+    assert.equal(first.payload.index, 0);
+    for (const [key, value] of Object.entries(item.metadata)) assert.deepEqual(first.payload[key], value);
+    await backend.queryCollection(name, [1, 0], 1, tenant);
+    await backend.hybridQuery(name, [1, 0], ['same'], 1, {}, tenant);
+    await backend.listItems(name, tenant);
+    await backend.getSavedHashes(name, tenant);
+    await backend.getItem(name, 42, tenant);
+    await backend.deleteVectors(name, [42], tenant);
+    await backend.purgeCollection(name, tenant);
+    assert.equal(requests.length, 8);
+    for (const { body } of requests) {
+        assert.ok(body.filter.must.some(c => c.key === 'content_type' && c.match.value === 'first'));
+    }
+});
+
+test('failed text replacement never deletes the original point', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://qdrant.test';
+    backend.getItem = async () => ({ hash: 42, metadata: { embeddingModel: 'old' } });
+    backend.insertVectors = async () => { throw new Error('upsert failed'); };
+    let deleted = false;
+    backend.deleteVectors = async () => { deleted = true; };
+    await assert.rejects(backend.updateItem('lore', 42, { hash: 23 }), /upsert failed/);
+    assert.equal(deleted, false);
+});
+
+test('metadata edits retain the original ID and tenant on legacy shared points', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://qdrant.test';
+    const original = {
+        id: 17, vector: [1, 0],
+        payload: { hash: 42, text: 'original', content_type: 'first', sourceId: 'unknown', embeddingModel: 'test' },
+    };
+    let updated;
+    backend._request = async (method, endpoint, body) => {
+        if (endpoint.endsWith('/scroll')) return { result: { points: [original] } };
+        assert.equal(method, 'PUT');
+        updated = body.points[0];
+    };
+    await backend.updateItemMetadata('vecthare_multitenancy', '42', {
+        content_type: 'other', text: 'changed', importance: 0, hash: 0,
+    }, { sourceId: 'first' });
+    assert.deepEqual(JSON.parse(JSON.stringify(updated)), {
+        ...original, payload: { ...original.payload, importance: 0 },
+    });
+});

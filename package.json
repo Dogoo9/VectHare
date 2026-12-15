@@ -1,7 +1,7 @@
 {
   "name": "similharity",
   "version": "3.2.1",
-  "description": "Vector database backend extensions for Similharity - LanceDB, Qdrant, and enhanced Vectra with full metadata storage",
+  "description": "Vector database backend extensions for Similharity - Qdrant and enhanced Vectra with full metadata storage",
   "main": "index.js",
   "type": "module",
   "author": "Coneja-Chibi",
@@ -14,7 +14,6 @@
     "plugin",
     "vectors",
     "embeddings",
-    "lancedb",
     "qdrant",
     "vectra",
     "similarity"
