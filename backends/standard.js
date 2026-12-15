@@ -306,6 +306,7 @@ export class StandardBackend extends VectorBackend {
                 collectionId: collectionId,
                 hashes: hashes,
                 source: settings.source || 'transformers',
+                model: modelFromSettings(settings),
             }),
         });
 
