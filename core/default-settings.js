@@ -46,7 +46,7 @@ export const defaultSettings = {
     protect: 5,
     insert: 3,
     min_chat_length: 0, // Minimum number of messages in chat before injection starts (0 = no minimum)
-    // Number of top results to retrieve from vector DB (top-K)
+    // Maximum number of entries to inject across lore and chat recall
     top_k: 3,
     // Separate retrieval budgets. candidate_k=null enables adaptive overfetch.
     candidate_k: null,

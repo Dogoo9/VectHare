@@ -17,7 +17,6 @@ import {
 import {
     ModuleWorkerWrapper,
     extension_settings,
-    getContext,
 } from '../../../extensions.js';
 import { debounce } from '../../../utils.js';
 import { debounce_timeout } from '../../../constants.js';
@@ -38,7 +37,7 @@ import { loadWebLlmModels, updateWebLlmStatus } from './ui/webllm-ui.js';
 import { initializeVisualizer } from './ui/chunk-visualizer.js';
 import { initializeDatabaseBrowser } from './ui/database-browser.js';
 import { initializeSceneMarkers, setSceneSettings } from './ui/scene-markers.js';
-import { initializeWorldInfoIntegration, applySemanticEntriesToPrompt } from './core/world-info-integration.js';
+import { initializeWorldInfoIntegration, beginWorldInfoScan } from './core/world-info-integration.js';
 import { pluginRequest } from './backends/similharity-backend.js';
 import { REMOVED_BACKENDS } from './backends/backend-manager.js';
 import { configureLogger, logger } from './utils/logger.js';
@@ -47,6 +46,7 @@ import { configureLogger, logger } from './utils/logger.js';
 import './core/emotion-classifier.js';
 // Runtime settings (merged with saved settings)
 const settings = structuredClone(defaultSettings);
+let worldInfoHookAvailable = false;
 
 // Module worker for automatic syncing
 const moduleWorker = new ModuleWorkerWrapper(async () => {
@@ -65,7 +65,8 @@ const onChatEvent = debounce(async () => await moduleWorker.update(), debounce_t
  * Generation interceptor - searches and injects relevant messages
  */
 async function vecthare_rearrangeChat(chat, _contextSize, _abort, type) {
-    await rearrangeChat(chat, settings, type);
+    await rearrangeChat(chat, settings, type, worldInfoHookAvailable);
+    if (worldInfoHookAvailable) beginWorldInfoScan(type);
 }
 
 // Export to window for ST to call
@@ -147,6 +148,8 @@ jQuery(async () => {
     Object.assign(settings, {
         ...structuredClone(defaultSettings),
         ...extension_settings.vecthare,
+        // Older installations stored the output limit only under "insert".
+        top_k: extension_settings.vecthare.top_k ?? extension_settings.vecthare.insert ?? defaultSettings.top_k,
         temporal_decay: {
             ...defaultSettings.temporal_decay,
             ...extension_settings.vecthare.temporal_decay
@@ -195,7 +198,7 @@ jQuery(async () => {
     initializeSceneMarkers();
 
     // Initialize world info integration hooks
-    initializeWorldInfoIntegration();
+    worldInfoHookAvailable = initializeWorldInfoIntegration(settings);
 
     // VEC-34: Discover existing collections with retry mechanism
     // Uses exponential backoff to handle temporary backend unavailability
@@ -234,18 +237,6 @@ jQuery(async () => {
     eventSource.on(event_types.MESSAGE_SENT, onChatEvent);
     eventSource.on(event_types.MESSAGE_RECEIVED, onChatEvent);
     eventSource.on(event_types.MESSAGE_SWIPED, onChatEvent);
-    // Hook the final World Info scan loop: keyword activation is authoritative
-    // here, and the awaited event completes before ST assembles the prompt.
-    if (event_types.WORLDINFO_SCAN_DONE) {
-        eventSource.on(event_types.WORLDINFO_SCAN_DONE, async (scan) => {
-            if (scan?.state?.next) return;
-            await applySemanticEntriesToPrompt(
-                getContext().chat || [],
-                settings,
-                scan?.activated?.entries,
-            );
-        });
-    }
     // When a chat is deleted, remove the collections that were built from it
     const onChatDeleted = async (chatId) => {
         if (!chatId) return;

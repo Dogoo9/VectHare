@@ -412,10 +412,11 @@ export class StandardBackend extends VectorBackend {
             console.warn('VectHare: query-multi failed, falling back to individual queries');
             const results = {};
             const errors = [];
+            const fallbackSettings = { ...settings, score_threshold: threshold };
             const concurrency = Math.max(1, Math.min(8, Number(settings.multi_query_concurrency) || 4));
             await AsyncUtils.parallel(collectionIds.map(collectionId => async () => {
                 try {
-                    results[collectionId] = await this.queryCollection(collectionId, searchText, topK, settings, queryVector);
+                    results[collectionId] = await this.queryCollection(collectionId, searchText, topK, fallbackSettings, queryVector);
                 } catch (e) {
                     console.error(`VectHare: Query failed for collection ${collectionId}:`, e.message);
                     errors.push(`${collectionId}: ${e.message}`);

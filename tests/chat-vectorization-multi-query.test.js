@@ -137,14 +137,14 @@ describe('queryAndMergeCollections multi-query', () => {
         expect(queryMultipleCollections).toHaveBeenCalledOnce();
         // Backend thresholding is deliberately disabled so low-scoring exact
         // keyword hits survive long enough to be promoted locally.
-        expect(queryMultipleCollections).toHaveBeenCalledWith(['first', 'second'], 'query', 500, 0, expect.any(Object));
+        expect(queryMultipleCollections).toHaveBeenCalledWith(['first', 'second'], 'query', 25, 0, expect.any(Object));
         expect(results.map(result => result.collectionId)).toEqual(['first', 'second']);
         expect(results.map(result => result.metadata.collectionId)).toEqual(['first', 'second']);
         expect(results.map(result => result.score)).toEqual([0.9, 0.8]);
         expect(results[0].fusedScore).toBeCloseTo(1 / 61);
     });
 
-    it('resolves both candidate budget names without aborting retrieval', async () => {
+    it('uses the configured candidate count instead of the maximum', async () => {
         queryMultipleCollections.mockResolvedValue({
             collection: { hashes: [99], metadata: [{ text: 'keyword result', score: 0.4 }] },
         });
@@ -154,7 +154,7 @@ describe('queryAndMergeCollections multi-query', () => {
             { trace: [], chunkFates: {} },
         )).resolves.toHaveLength(1);
         expect(queryMultipleCollections).toHaveBeenCalledWith(
-            ['collection'], 'keyword', 500, 0, expect.any(Object),
+            ['collection'], 'keyword', 23, 0, expect.any(Object),
         );
     });
 
@@ -237,6 +237,27 @@ describe('rearrangeChat retrieval timings', () => {
         } finally {
             settings.vecthare_collection_registry = [];
             delete settings.collections.notes;
+        }
+    });
+
+    it('leaves lorebooks to the semantic WI hook only when available and enabled', async () => {
+        globalThis.toastr = { error: vi.fn() };
+        globalThis.window = {};
+        const saved = extension_settings.vecthare;
+        extension_settings.vecthare = {
+            collections: { vecthare_lorebook_test: { alwaysActive: true }, notes: { alwaysActive: true } },
+            vecthare_collection_registry: ['vecthare_lorebook_test', 'notes'],
+        };
+        try {
+            for (const [enabled, available] of [[true, true], [false, true], [true, false]]) {
+                queryMultipleCollections.mockReset().mockResolvedValue({});
+                await rearrangeChat([{ mes: 'Find notes' }], { enabled_world_info: enabled }, 'normal', available);
+                const ids = queryMultipleCollections.mock.calls[0][0];
+                expect(ids).toContain('notes');
+                expect(ids.includes('vecthare_lorebook_test')).toBe(!(enabled && available));
+            }
+        } finally {
+            extension_settings.vecthare = saved;
         }
     });
 

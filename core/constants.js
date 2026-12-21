@@ -16,6 +16,8 @@
 
 /** Extension prompt tag for SillyTavern's prompt system */
 export const EXTENSION_PROMPT_TAG = '3_vecthare';
+// The World Info scan runs after chat retrieval and must never overwrite it.
+export const WORLD_INFO_PROMPT_TAG = 'vecthare_world_info';
 
 // =============================================================================
 // PERFORMANCE & RATE LIMITING

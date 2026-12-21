@@ -213,6 +213,16 @@ function filterResultsByKeywords(results) {
     return results;
   }
 
+  return filterSearchResults(results, metadata => {
+    const chunkKeywords = (metadata.keywords || []).map(kw =>
+      (typeof kw === 'object' ? kw.text : kw)?.toLowerCase()
+    ).filter(Boolean);
+    return filterKeywords.some(fk => chunkKeywords.includes(fk));
+  });
+}
+
+/** Keep hashes paired with their metadata when filtering ranked results. */
+function filterSearchResults(results, accepts, topK = Infinity) {
   const filtered = {};
 
   for (const [collectionId, collectionResults] of Object.entries(results)) {
@@ -223,17 +233,10 @@ function filterResultsByKeywords(results) {
 
     for (let i = 0; i < collectionResults.hashes.length; i++) {
       const metadata = collectionResults.metadata?.[i] || {};
-      const chunkKeywords = (metadata.keywords || []).map(kw =>
-        (typeof kw === 'object' ? kw.text : kw)?.toLowerCase()
-      ).filter(Boolean);
-
-      // Check if chunk has ANY of the filter keywords
-      const hasMatch = filterKeywords.some(fk => chunkKeywords.includes(fk));
-
-      if (hasMatch) {
-        filteredHashes.push(collectionResults.hashes[i]);
-        filteredMetadata.push(metadata);
-      }
+      if (!accepts(metadata)) continue;
+      filteredHashes.push(collectionResults.hashes[i]);
+      filteredMetadata.push(metadata);
+      if (filteredHashes.length >= topK) break;
     }
 
     if (filteredHashes.length > 0) {
@@ -247,6 +250,15 @@ function filterResultsByKeywords(results) {
   return filtered;
 }
 
+/** Number inputs allow out-of-range values when the user types directly. */
+function readSearchLimit(selector, integer = false) {
+  const input = document.querySelector(selector);
+  const value = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : Number(input.defaultValue);
+  const limit = Math.max(Number(input.min), Math.min(Number(input.max), integer ? Math.trunc(value) : value));
+  input.value = String(limit);
+  return limit;
+}
+
 /**
  * Performs semantic search across collections
  */
@@ -257,8 +269,8 @@ async function performSearch() {
     return;
   }
 
-  const topK = parseInt($("#vecthare_search_topk").val()) || 5;
-  const threshold = parseFloat($("#vecthare_search_threshold").val()) || 0.3;
+  const topK = readSearchLimit("#vecthare_search_topk", true);
+  const threshold = readSearchLimit("#vecthare_search_threshold");
   const enabledOnly = $("#vecthare_search_enabled_only").is(":checked");
 
   // Get collection IDs to search
@@ -293,7 +305,8 @@ async function performSearch() {
     `);
 
   try {
-    const results = await queryMultipleCollections(
+    const hybridEnabled = browserState.settings.hybrid_search_enabled;
+    const rawResults = await queryMultipleCollections(
       collectionIds,
       query,
       topK,
@@ -301,6 +314,12 @@ async function performSearch() {
       browserState.settings,
     );
 
+    // Hybrid scores are calculated after the backend query. Native vector
+    // search already applied the threshold and may omit similarity scores.
+    const results = filterSearchResults(rawResults, metadata => {
+      if (!hybridEnabled && !metadata.hybridSearch) return true;
+      return metadata.score == null || metadata.score >= threshold;
+    }, topK);
     browserState.searchResults = results;
 
     // Apply keyword filter if set

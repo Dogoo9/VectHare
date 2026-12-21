@@ -37,7 +37,7 @@ import { processChunkGroups, mergeVirtualLinks } from './chunk-groups.js';
 import { createDebugData, setLastSearchDebug, addTrace, recordChunkFate } from '../ui/search-debug.js';
 import { LRUCache } from '../utils/data-structures.js';
 import '../../../../../script.js'; // side effects only
-import { normalizeQueryDepth, EXTENSION_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
+import { normalizeQueryDepth, EXTENSION_PROMPT_TAG, WORLD_INFO_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
 import { estimateChunkTokens, isNamedChunk, resolveRetrievalBudgets, selectFinalChunks } from './retrieval-budget.js';
 import { fuseCollectionResults } from './collection-fusion.js';
 import { configureLogger, logger } from '../utils/logger.js';
@@ -794,7 +794,7 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
     // Fetch the candidate budget from each backend. `top_k`/`final_k` is the
     // final injection limit and using it here caused Qdrant to return only that
     // tiny prefix before conditions, thresholds, and fusion could run.
-    const { candidateKMax } = resolveRetrievalBudgets(settings);
+    const { candidateK, candidateKMax } = resolveRetrievalBudgets(settings);
 
     // PERF: Build hash-to-message Map once for O(1) lookups instead of O(n) find() per chunk
     const chatHashMap = new Map();
@@ -818,7 +818,7 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
     // would discard low-vector-score keyword hits before they can be promoted
     // to an authoritative 100% match.
     const outcomes = await Promise.allSettled(queries.map(query => queryMultipleCollections(
-        query.collections, query.text, candidateKMax, 0, settings,
+        query.collections, query.text, candidateK, 0, settings,
     )));
     const resultMaps = outcomes.filter(outcome => outcome.status === 'fulfilled').map(outcome => outcome.value);
     let resultMap;
@@ -882,7 +882,7 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
 
                 // TRACE: Record initial chunk state
                 recordChunkFate(debugData, hash, 'vector_search', 'passed', null, {
-                    finalScore: meta.score || 1.0,
+                    finalScore: meta.score ?? 1.0,
                     originalScore: meta.originalScore,
                     keywordBoost: meta.keywordBoost,
                     matchedKeywords: meta.matchedKeywords,
@@ -1890,14 +1890,27 @@ function resolveStickyLore(selected, settings, finalK, activeCollections) {
  * per-turn additions, and recalled chat messages.
  */
 function planInjection(chunks, chat, settings, finalK, activeCollections) {
+    // Validate recalled messages against live history before they compete for
+    // a slot. Their character limit is separate from the lore token limit.
     const recallOn = settings.chat_recall_enabled === true;
-    const recall = recallOn ? selectRecallChunks(chunks.filter(isRecallChunk), chat, settings) : [];
-    const selected = selectFinalChunks(recallOn ? chunks.filter(chunk => !isRecallChunk(chunk)) : chunks, finalK, { maxTokens: settings.lore_max_tokens });
-    if (settings.sticky_lore === false) return { stable: selected, delta: [], recall };
+    const recalled = recallOn ? selectRecallChunks(chunks.filter(isRecallChunk), chat, settings) : [];
+    const ordinary = recallOn ? chunks.filter(chunk => !isRecallChunk(chunk)) : chunks;
+    const recallSet = new Set(recalled);
+    const budget = {
+        maxTokens: settings.lore_max_tokens,
+        tokenCost: chunk => recallSet.has(chunk) ? 0 : estimateChunkTokens(chunk),
+    };
+    const ranked = selectFinalChunks([...ordinary, ...recalled], finalK, budget);
+    const selected = ranked.filter(chunk => !recallSet.has(chunk));
+    const recall = recalled.filter(chunk => ranked.includes(chunk));
+    if (settings.sticky_lore === false) {
+        resetStickyLore();
+        return { stable: selected, delta: [], recall };
+    }
 
     const lore = selected.filter(chunk => !isChatChunk(chunk));
-    const stable = resolveStickyLore(lore, settings, finalK, activeCollections);
-    const stableTexts = new Set(stable.map(chunk => chunk.text));
+    const cached = resolveStickyLore(lore, settings, finalK, activeCollections);
+    const stableTexts = new Set(cached.map(chunk => chunk.text));
     const deltaLimit = Math.max(0, Math.trunc(settings.sticky_delta_k ?? 4));
     const deltaMaxTokens = Math.max(0, Math.trunc(settings.sticky_delta_max_tokens ?? 1200));
     let deltaTokens = 0;
@@ -1911,8 +1924,25 @@ function planInjection(chunks, chat, settings, finalK, activeCollections) {
         deltaTokens += cost;
         return true;
     });
-    const delta = [...newLore, ...selected.filter(isChatChunk)];
-    return { stable, delta, recall };
+    const chatHits = selected.filter(isChatChunk);
+    const delta = [...newLore, ...chatHits];
+
+    // Current named hits and chat messages that won a slot take precedence,
+    // then cached lore, then optional semantic additions. Use current keyword
+    // flags for cached entries named this turn without reordering the block.
+    const named = new Map(lore.filter(isNamedChunk).map(chunk => [chunk.text, chunk]));
+    const stable = cached.map(chunk => named.get(chunk.text) ?? chunk);
+    const current = new Set([...named.values(), ...chatHits, ...recall]);
+    const stableSet = new Set(stable);
+    const kept = new Set(selectFinalChunks([...stable, ...delta, ...recall], finalK, {
+        ...budget,
+        priority: chunk => current.has(chunk) ? 2 : stableSet.has(chunk) ? 1 : 0,
+    }));
+    return {
+        stable: stable.filter(chunk => kept.has(chunk)),
+        delta: delta.filter(chunk => kept.has(chunk)),
+        recall: recall.filter(chunk => kept.has(chunk)),
+    };
 }
 
 // Blocks that change every turn go after the newest message (depth 0). Sliding-window
@@ -1938,30 +1968,30 @@ function injectInChatBlock(tag, text) {
  * @param {object[]} chat Current chat messages
  * @param {object} settings VectHare settings
  * @param {string} type Generation type
+ * @param {boolean} worldInfoHookAvailable Whether the host supplies a separate World Info scan
  */
-export async function rearrangeChat(chat, settings, type) {
+export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable = false) {
     configureLogger({ level: settings.log_level || 'info', content: settings.log_content === true });
     const retrievalStarted = performance.now();
     logger.debug('Retrieval started', { type, chatLength: chat?.length || 0 });
 
     try {
-        // === EARLY EXITS ===
-        if (type === 'quiet') {
-            logger.debug('VectHare: Skipping quiet prompt');
-            return;
-        }
-
-        // Clear extension prompts (main + any position-specific tags from previous run)
+        // Clear all prompts before early returns. A previous turn may have
+        // used many more position/depth combinations, or the host may skip WI.
         setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
-        // Clear position-specific tags (max 10 should be more than enough)
-        for (let i = 0; i < 10; i++) {
-            const posTag = `${EXTENSION_PROMPT_TAG}_pos${i}`;
-            if (extension_prompts[posTag]) {
-                setExtensionPrompt(posTag, '', 0, 0, false);
+        setExtensionPrompt(WORLD_INFO_PROMPT_TAG, '', settings.position, settings.depth, false);
+        for (const tag of Object.keys(extension_prompts)) {
+            if (tag.startsWith(`${EXTENSION_PROMPT_TAG}_pos`)) {
+                setExtensionPrompt(tag, '', 0, 0, false);
             }
         }
         injectInChatBlock(DELTA_PROMPT_TAG, '');
         injectInChatBlock(RECALL_PROMPT_TAG, '');
+
+        if (type === 'quiet') {
+            logger.debug('VectHare: Skipping quiet prompt');
+            return;
+        }
 
         if (!getCurrentChatId() || !Array.isArray(chat)) {
             logger.debug('VectHare: No chat selected');
@@ -1977,20 +2007,11 @@ export async function rearrangeChat(chat, settings, type) {
 
         // === STAGE 1: Gather collections to query ===
         const collectionsToQuery = gatherCollectionsToQuery(settings);
-        // Allow continuing with WI-only mode if enabled_world_info is set
-        const hasCollections = collectionsToQuery.length > 0;
-        const canQueryWI = settings.enabled_world_info;
-
-        if (!hasCollections && !canQueryWI) {
-            console.warn('⚠️ VectHare: No enabled collections to query and World Info disabled - chunks cannot be injected!');
-            logger.debug('   💡 Make sure you have enabled at least one collection in VectHare settings, or enable World Info');
+        if (!collectionsToQuery.length) {
+            logger.debug('VectHare: No regular collections to query');
             return;
         }
-        if (hasCollections) {
-            logger.debug(`VectHare: Will query ${collectionsToQuery.length} collections:`, collectionsToQuery);
-        } else {
-            logger.debug('VectHare: No regular collections enabled, but World Info is enabled - will query lorebooks only');
-        }
+        logger.debug(`VectHare: Will query ${collectionsToQuery.length} collections:`, collectionsToQuery);
 
         // === STAGE 2: Build search query ===
         const memoryText = readSummaryMemory(settings);
@@ -2014,39 +2035,35 @@ export async function rearrangeChat(chat, settings, type) {
         logger.debug(`VectHare: Extracted ${queryKeywords.length} keywords from query:`, queryKeywordTexts);
 
         // === STAGE 3: Filter by activation conditions ===
-        let activeCollections = [];
         const collectionDecisions = [];
-        if (hasCollections) {
-            const searchContext = buildSearchContext(chat, normalizeQueryDepth(settings.query), [], {
-                generationType: type || 'normal',
-                isGroupChat: getContext().groupId != null,
-                currentCharacter: getContext().name2 || null,
-                activeLorebookEntries: [],
-                currentChatId: getCurrentChatId(),
-                currentCharacterId: getContext().characterId || null,
-                collectionDecisions
-            });
-            searchContext.collectionDecisions = collectionDecisions;
-            activeCollections = withChatRecallCollection(
-                await filterActiveCollections(collectionsToQuery, searchContext), settings,
-            );
-        }
-
-        // Allow WI-only mode even if no regular collections pass filters
-        if (activeCollections.length === 0 && !canQueryWI) {
-            logger.debug('⚠️ VectHare: No collections passed activation conditions and World Info disabled - chunks cannot be injected!');
-            logger.debug('   💡 Check your collection activation conditions in VectHare settings');
+        const searchContext = buildSearchContext(chat, normalizeQueryDepth(settings.query), [], {
+            generationType: type || 'normal',
+            isGroupChat: getContext().groupId != null,
+            currentCharacter: getContext().name2 || null,
+            activeLorebookEntries: [],
+            currentChatId: getCurrentChatId(),
+            currentCharacterId: getContext().characterId || null,
+            collectionDecisions
+        });
+        searchContext.collectionDecisions = collectionDecisions;
+        // Evaluate exclusivity before routing lorebooks to the WI scan. Querying
+        // them again here would bypass their caps and duplicate prompt entries.
+        const activated = await filterActiveCollections(collectionsToQuery, searchContext);
+        const regular = worldInfoHookAvailable && settings.enabled_world_info
+            ? activated.filter(id => parseCollectionId(parseRegistryKey(id).collectionId).type !== 'lorebook')
+            : activated;
+        const activeCollections = withChatRecallCollection(regular, settings);
+        if (!activeCollections.length) {
+            logger.debug('VectHare: No collections passed activation conditions');
             return;
         }
-        if (activeCollections.length > 0) {
-            logger.debug(`✅ VectHare: ${activeCollections.length} collections passed activation filters:`, activeCollections);
-        }
+        logger.debug(`✅ VectHare: ${activeCollections.length} collections passed activation filters:`, activeCollections);
 
         // === INITIALIZE DEBUG DATA ===
         const debugData = createDebugData();
         debugData.query = queryText;
         debugData.queryKeywords = queryKeywordTexts;
-        debugData.collectionId = activeCollections.length > 0 ? activeCollections.join(', ') : 'world_info_only';
+        debugData.collectionId = activeCollections.join(', ');
         debugData.collectionsQueried = activeCollections;
         debugData.collectionDecisions = collectionDecisions;
         const { candidateK, rerankK, finalK, candidateKMax } = resolveRetrievalBudgets(settings);
@@ -2175,7 +2192,7 @@ export async function rearrangeChat(chat, settings, type) {
             chunks: chunks,
             query: queryText,
             timestamp: Date.now(),
-            settings: { threshold: settings.score_threshold, topK: (settings.top_k ?? settings.insert), temporal_decay: settings.temporal_decay }
+            settings: { threshold: settings.score_threshold, topK: finalK, temporal_decay: settings.temporal_decay }
         };
         logger.debug(`VectHare: Stored ${chunks.length} chunks for visualizer`);
 

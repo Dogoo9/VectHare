@@ -263,7 +263,11 @@ Look for the update notification in the Extensions panel, or manually check with
 | **Chunking Strategy** | Per Message, Conversation Turns, Message Batch, Per Scene |
 | **Score Threshold** | Minimum similarity to include chunk (0.0-1.0) |
 | **Query Depth** | How many recent messages activation triggers and conditions can scan (1–100, default 2). Each trigger or pattern can set a shorter scan depth. |
-| **Max Entries to Inject** | How many chunks to inject into the prompt |
+| **Max Entries to Inject (Top K)** | Total entries across stable lore, per-turn additions and recalled messages. A named entry takes priority and still uses a slot. |
+| **Qdrant Candidates** | Candidates per collection for each search, before filtering. The minimum is Top K. A backend can fetch more internally for scoring. |
+| **Semantic World Info** | When enabled, the World Info scan handles vectorized lorebooks separately. **Top-K per Lorebook** and **Max Entries** cap each book and the combined total, even with **Enabled for all entries** checked. |
+
+For example, with Top K set to 3, two cached entries and one recalled message fill the prompt allowance. Filters, duplicate removal and token limits can leave slots empty. The Database Browser has its own results limit per collection.
 
 Query Depth limits activation checks. Semantic search uses the latest user message and the end of the latest reply separately. World Info has its own query depth.
 

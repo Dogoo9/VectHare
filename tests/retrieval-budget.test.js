@@ -16,6 +16,13 @@ describe('retrieval budgets', () => {
         });
     });
 
+    it('falls back safely when saved limits are not finite numbers', () => {
+        expect(resolveRetrievalBudgets({
+            final_k: 'invalid', top_k: '2', candidate_k_max: 'invalid', candidate_k: Infinity, rerank_k: NaN,
+        })).toEqual({ finalK: 2, candidateK: 22, rerankK: 22, candidateKMax: 500 });
+        expect(selectFinalChunks([{ score: 1 }], 0)).toEqual([]);
+    });
+
     it('fills finalK from lower-ranked valid candidates after the score threshold', () => {
         const candidates = [
             { id: 'disabled', score: .99, disabled: true },

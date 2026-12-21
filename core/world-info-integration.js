@@ -14,14 +14,14 @@ import { extension_settings, getContext } from '../../../../extensions.js';
 import { queryMultipleCollections } from './core-vector-api.js';
 import {
     getCollectionMeta,
+    getChatCollectionPolicy,
     isCollectionEnabled,
     shouldCollectionActivate,
     applyChatCollectionPolicy,
 } from './collection-metadata.js';
-import { parseRegistryKey } from './collection-ids.js';
-import { buildLorebookCollectionId } from './collection-ids.js';
-import { setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
-import { normalizeQueryDepth, EXTENSION_PROMPT_TAG } from './constants.js';
+import { buildLorebookCollectionId, parseCollectionId, parseRegistryKey } from './collection-ids.js';
+import { eventSource, event_types, setExtensionPrompt, getCurrentChatId } from '../../../../../script.js';
+import { normalizeQueryDepth, WORLD_INFO_PROMPT_TAG } from './constants.js';
 import { buildSearchContext } from './conditional-activation.js';
 import { loadWorldInfo } from '../../../../world-info.js';
 import { logger } from '../utils/logger.js';
@@ -101,13 +101,12 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     // Lower threshold for hybrid search since RRF fusion produces lower absolute scores
     const baseThreshold = settings.world_info_threshold ?? 0.3;
     const threshold = settings.hybrid_search_enabled ? baseThreshold * 0.8 : baseThreshold;
-    const configuredTopK = settings.world_info_top_k || 3;
-    // "Enabled for all entries" must widen the actual backend query, not just
-    // bypass de-duplication after Qdrant has already returned a tiny top-K.
-    // The global maximum remains the final hard cap below.
-    const topK = settings.world_info_enabled_for_all
-        ? Math.max(configuredTopK, settings.world_info_max_entries ?? 10)
-        : configuredTopK;
+    const perBookK = Math.max(1, Number.parseInt(settings.world_info_top_k, 10) || 3);
+    const maxEntries = Math.max(0, Number.parseInt(settings.world_info_max_entries ?? 10, 10));
+    if (!maxEntries) return [];
+    // A wider candidate search can backfill disabled or deleted entries.
+    // Both output limits still apply after live filtering and deduplication.
+    const candidateK = settings.world_info_enabled_for_all ? Math.max(perBookK, maxEntries) : perBookK;
 
     // Build search context for activation filter evaluation
     const context = getContext();
@@ -140,7 +139,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     if (rawIds.length > 0) {
         try {
             // Threshold is applied below, after keyword boosting has run.
-            resultMap = await queryMultipleCollections(rawIds, query, topK, 0, settings);
+            resultMap = await queryMultipleCollections(rawIds, query, candidateK, 0, settings);
         } catch (error) {
             console.warn('VectHare: Failed to query lorebook collections:', error);
         }
@@ -198,17 +197,10 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
     // Sort by score descending
     semanticEntries.sort((a, b) => b.score - a.score);
 
-    // Deduplicate with already active entries unless the user enables all semantic entries.
-    const deduplicatedEntries = settings.world_info_enabled_for_all
-        ? semanticEntries
-        : deduplicateWithActiveEntries(semanticEntries, activeEntries);
-
-    // Cap the number of entries actually returned for injection.
-    const maxEntries = settings.world_info_max_entries ?? 10;
-    const limitedEntries = deduplicatedEntries.slice(0, maxEntries);
-
-    logger.debug(`VectHare: Found ${limitedEntries.length} semantic WI entries to activate` +
-        (deduplicatedEntries.length > limitedEntries.length ? ` (capped from ${deduplicatedEntries.length} by Max Entries)` : ''));
+    const limitedEntries = selectWorldInfoEntries(
+        semanticEntries, settings.world_info_enabled_for_all ? [] : activeEntries, perBookK, maxEntries,
+    );
+    logger.debug(`VectHare: Selected ${limitedEntries.length} of ${semanticEntries.length} semantic WI entries`);
     return limitedEntries;
 }
 
@@ -251,15 +243,17 @@ export function normalizeActiveLorebookEntries(activeEntries) {
  */
 async function getEnabledLorebookCollections(settings, searchContext) {
     const collections = [];
+    const chatId = searchContext?.currentChatId || getCurrentChatId();
+    const { selectedCollections } = getChatCollectionPolicy(chatId);
     const collectionRegistry = applyChatCollectionPolicy(
-        liveRegistry(settings),
-        searchContext?.currentChatId || getCurrentChatId(),
+        [...new Set([...liveRegistry(settings), ...selectedCollections])],
+        chatId,
         { lorebooksOnly: true }
     );
 
     for (const collectionId of collectionRegistry) {
         // Check if this is a lorebook collection
-        if (!collectionId.includes('lorebook')) {
+        if (parseCollectionId(parseRegistryKey(collectionId).collectionId).type !== 'lorebook') {
             continue;
         }
 
@@ -298,34 +292,35 @@ async function getEnabledLorebookCollections(settings, searchContext) {
     return collections;
 }
 
-/**
- * Deduplicate semantic entries with already active entries
- * @param {object[]} semanticEntries - Entries from vector search
- * @param {object[]} activeEntries - Already active entries from keyword matching
- * @returns {object[]} Deduplicated entries
- */
-function deduplicateWithActiveEntries(semanticEntries, activeEntries) {
-    const activeUids = new Set(activeEntries
-        .map(entry => resolveEntryUid(entry))
-        .filter(uid => uid !== undefined && uid !== null)
-        .map(String));
+/** Select in score order. UIDs and per-book limits span all indexes of the same lorebook. */
+function selectWorldInfoEntries(semanticEntries, activeEntries, perBookK, maxEntries) {
+    const activeBooksByUid = new Map();
+    for (const entry of activeEntries) {
+        const uid = normalizeWorldInfoUid(resolveEntryUid(entry));
+        if (!uid) continue;
+        if (!activeBooksByUid.has(uid)) activeBooksByUid.set(uid, new Set());
+        activeBooksByUid.get(uid).add(entry.lorebookName);
+    }
     const activeContents = new Set(activeEntries.map(e => e.content?.trim().toLowerCase()));
-
-    return semanticEntries.filter(entry => {
-        // Skip if UID already active
-        const entryUid = resolveEntryUid(entry);
-        if (entryUid !== undefined && entryUid !== null && activeUids.has(String(entryUid))) {
-            return false;
-        }
-
-        // Skip if content already active (fuzzy match)
+    const selectedByBook = new Map();
+    const selected = [];
+    for (const entry of semanticEntries) {
+        const book = entry.lorebookName;
+        const uid = normalizeWorldInfoUid(entry.uid);
+        const activeBooks = activeBooksByUid.get(uid);
+        // Older hosts sometimes provide only a UID without its world.
+        if (activeBooks?.has(book) || activeBooks?.has('')) continue;
         const content = entry.content?.trim().toLowerCase();
-        if (content && activeContents.has(content)) {
-            return false;
-        }
+        if (content && activeContents.has(content)) continue;
 
-        return true;
-    });
+        if (!selectedByBook.has(book)) selectedByBook.set(book, new Set());
+        const seen = selectedByBook.get(book);
+        if (seen.size >= perBookK || seen.has(uid)) continue;
+        seen.add(uid || entry);
+        selected.push(entry);
+        if (selected.length === maxEntries) break;
+    }
+    return selected;
 }
 
 // ============================================================================
@@ -425,7 +420,7 @@ export function enhanceWorldInfoEntriesUI(lorebookName, entries, settings) {
  * Initialize world info integration hooks
  * This should be called when VectHare loads
  */
-export function initializeWorldInfoIntegration() {
+export function initializeWorldInfoIntegration(settings) {
     // Make functions available globally for ST to call
     window.VectHare_WorldInfo = {
         getSemanticEntries: getSemanticWorldInfoEntries,
@@ -435,13 +430,35 @@ export function initializeWorldInfoIntegration() {
         enhanceEntriesUI: enhanceWorldInfoEntriesUI
     };
 
+    if (!settings || !event_types.WORLDINFO_SCAN_DONE) return false;
+    const finishScan = async (activeEntries) => {
+        if (!pendingChatId || pendingChatId !== getCurrentChatId()) return;
+        pendingChatId = null;
+        await applySemanticEntriesToPrompt(getContext().chat || [], settings, activeEntries);
+    };
+    eventSource.on(event_types.WORLDINFO_SCAN_DONE, async (scan) => {
+        if (!scan?.state?.next) await finishScan(scan?.activated?.entries);
+    });
+    if (event_types.WORLDINFO_ENTRIES_LOADED) {
+        // ST returns before the scan loop when it has no native lore entries.
+        eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, async (entries) => {
+            const lists = [entries.globalLore, entries.characterLore, entries.chatLore, entries.personaLore];
+            if (lists.every(list => Array.isArray(list) && !list.length)) await finishScan([]);
+        });
+    }
     logger.debug('VectHare: World Info integration hooks initialized');
+    return true;
+}
+
+// Only the generation interceptor arms a scan. ST also loads entries for
+// chat preloading, dry runs and other extensions.
+let pendingChatId = null;
+export function beginWorldInfoScan(type) {
+    pendingChatId = type === 'quiet' ? null : getCurrentChatId();
 }
 
 /**
  * Query semantic WI entries and inject them into the prompt extension tag.
- * Intended to be called on MESSAGE_SENT to ensure lorebook semantic hits
- * are available for the subsequent generation.
  * @param {object[]} chat Current chat messages
  * @param {object} settings VectHare settings
  */
@@ -452,7 +469,7 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
         // stale lore into the next prompt.
         const position = settings?.position || 0;
         const depth = settings?.depth ?? 2;
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', position, depth, false);
+        setExtensionPrompt(WORLD_INFO_PROMPT_TAG, '', position, depth, false);
         if (!settings || !settings.enabled_world_info) return [];
 
         const normalizedActiveEntries = normalizeActiveLorebookEntries(activeEntries);
@@ -474,7 +491,7 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
         const fullText = (settings.rag_context ? settings.rag_context + '\n\n' : '') + text;
 
         // Inject into ST extension prompt tag so generation will include it
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, fullText, position, depth, false);
+        setExtensionPrompt(WORLD_INFO_PROMPT_TAG, fullText, position, depth, false);
         logger.debug(`VectHare: Injected ${entries.length} semantic WI entries into prompt`);
         return entries;
     } catch (err) {

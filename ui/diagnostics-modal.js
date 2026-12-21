@@ -709,7 +709,7 @@ function handleDiagnosticFix(action, silent = false) {
             break;
 
         case 'fix_counts':
-            if ((settings.top_k ?? settings.insert) < 1) {
+            if ((settings.final_k ?? settings.top_k ?? settings.insert) < 1) {
                 $('#vecthare_topk').val(3).trigger('input');
             }
             if (Number(settings.query) !== normalizeQueryDepth(settings.query)) {

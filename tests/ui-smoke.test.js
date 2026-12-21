@@ -8,6 +8,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import $ from 'jquery';
 import { defaultSettings } from '../core/default-settings.js';
+import { resolveRetrievalBudgets } from '../core/retrieval-budget.js';
 
 const fetchMock = vi.fn(async () => ({
     ok: true,
@@ -21,6 +22,7 @@ const fetchMock = vi.fn(async () => ({
 const XSS_NAME = '<img src=x onerror="window.__xss=1">';
 vi.mock('../core/collection-loader.js', async importOriginal => ({
     ...await importOriginal(),
+    discoverExistingCollections: vi.fn(async () => []),
     loadAllCollections: vi.fn(async () => [{
         id: 'vecthare_chat_alice_u1',
         registryKey: 'standard:transformers:vecthare_chat_alice_u1',
@@ -107,6 +109,44 @@ describe('UI smoke test', () => {
         expect(document.querySelectorAll('#vecthare_topk_value')).toHaveLength(1);
     });
 
+    it('shows the active final limit and lets the Max Entries slider replace a saved override', async () => {
+        const { renderSettings } = await import('../ui/ui-manager.js');
+        const { extension_settings } = await import('../../../../extensions.js');
+        const { checkInsertQueryCounts } = await import('../diagnostics/configuration.js');
+        const settings = { ...baseSettings(), top_k: 3, final_k: 25 };
+        renderSettings('extensions_settings2', settings, {});
+
+        expect($('#vecthare_topk').val()).toBe('25');
+        expect($('#vecthare_topk_value').text()).toBe('25');
+        expect(checkInsertQueryCounts(settings).status).toBe('warning');
+        expect($('#vecthare_candidate_k_value').text()).toBe('100');
+        $('#vecthare_topk').val(2).trigger('input');
+
+        expect($('#vecthare_topk_value').text()).toBe('2');
+        expect($('#vecthare_candidate_k').val()).toBe('22');
+        expect($('#vecthare_candidate_k_value').text()).toBe('22');
+        expect(extension_settings.vecthare.candidate_k).toBeNull();
+        expect(resolveRetrievalBudgets(settings).finalK).toBe(2);
+        expect(resolveRetrievalBudgets(extension_settings.vecthare).finalK).toBe(2);
+    });
+
+    it('shows the effective candidate range without overwriting a smaller saved preference', async () => {
+        const { renderSettings } = await import('../ui/ui-manager.js');
+        const settings = { ...baseSettings(), top_k: 500, candidate_k: 50, candidate_k_max: 200 };
+        renderSettings('extensions_settings2', settings, {});
+
+        const candidates = $('#vecthare_candidate_k');
+        expect(candidates.val()).toBe('500');
+        expect($('#vecthare_candidate_k_value').text()).toBe('500');
+        $('#vecthare_topk').val(5).trigger('input');
+        expect(candidates.val()).toBe('50');
+        expect(candidates.attr('min')).toBe('5');
+        expect(candidates.attr('max')).toBe('200');
+        candidates.val(100).trigger('input');
+        expect(settings.candidate_k).toBe(100);
+        expect($('#vecthare_candidate_k_value').text()).toBe('100');
+    });
+
     it('opens the diagnostics modal', async () => {
         const { renderSettings } = await import('../ui/ui-manager.js');
         const { openDiagnosticsModal } = await import('../ui/diagnostics-modal.js');
@@ -167,6 +207,15 @@ describe('UI smoke test', () => {
         const { openSearchDebugModal } = await import('../ui/search-debug.js');
         openSearchDebugModal();
         await flush();
+        expect(errors).toEqual([]);
+    });
+
+    it('preserves an older insert-only limit when loading the extension', async () => {
+        const { extension_settings } = await import('../../../../extensions.js');
+        extension_settings.vecthare.insert = 7;
+        await import('../index.js');
+        await vi.waitFor(() => expect($('#vecthare_topk').val()).toBe('7'));
+        expect(resolveRetrievalBudgets(extension_settings.vecthare).finalK).toBe(7);
         expect(errors).toEqual([]);
     });
 

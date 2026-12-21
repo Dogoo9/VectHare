@@ -416,11 +416,11 @@ export function getSettingsHtml() {
 
                             <label for="vecthare_sticky_delta_max_tokens" style="display: block; margin-top: 12px;"><small>New Lore Per Turn Limit (tokens)</small></label>
                             <input id="vecthare_sticky_delta_max_tokens" class="text_pole" type="number" min="0" step="100" />
-                            <small class="vecthare_hint">Lore found between refreshes, added after the newest message. Newly named characters are always added. 0 turns the limit off.</small>
+                            <small class="vecthare_hint">Lore found between refreshes, added after the newest message. Named characters take priority within the entry limit. 0 turns the limit off.</small>
 
                             <label for="vecthare_lore_max_tokens" style="display: block; margin-top: 12px;"><small>Lore Token Limit</small></label>
                             <input id="vecthare_lore_max_tokens" class="text_pole" type="number" min="0" step="500" />
-                            <small class="vecthare_hint">Limits extra lore found by meaning. Entries named in the chat or story memory are always kept. 0 turns the limit off.</small>
+                            <small class="vecthare_hint">Limits extra lore found by meaning. Named entries can exceed this token limit but still count toward Max Entries to Inject. 0 turns the limit off.</small>
 
                             <label for="vecthare_summary_context_chars" style="display: block; margin-top: 12px;"><small>Summaryception Memory Used for Search (characters)</small></label>
                             <input id="vecthare_summary_context_chars" class="text_pole" type="number" min="0" step="100" />
@@ -449,16 +449,17 @@ export function getSettingsHtml() {
                             <input type="range" id="vecthare_deduplication_depth" class="vecthare-slider" min="0" max="500" step="10" />
                             <small class="vecthare_hint">Recent messages to check for duplicates (0 = check all, lower = allow older content to resurface)</small>
 
-                            <div style="margin-top:8px; display:flex; gap:8px; align-items:center;">
-                                <label for="vecthare_topk" style="margin:0; white-space:nowrap;"><small>Max Entries to Inject: <span id="vecthare_topk_value">3</span></small></label>
-                                <input id="vecthare_topk" type="range" class="vecthare-slider" min="1" max="500" step="1" />
-                                <small class="vecthare_hint" style="margin-left:8px;">Final output cap after enabled-state, keyword, score, and condition filtering</small>
-                            </div>
-                            <div style="margin-top:8px; display:flex; gap:8px; align-items:center;">
-                                <label for="vecthare_candidate_k" style="margin:0; white-space:nowrap;"><small>Qdrant Candidates: <span id="vecthare_candidate_k_value">25</span></small></label>
-                                <input id="vecthare_candidate_k" type="range" class="vecthare-slider" min="1" max="500" step="1" />
-                                <small class="vecthare_hint" style="margin-left:8px;">Entries searched before filtering; raising this does not inject the whole collection</small>
-                            </div>
+                            <label for="vecthare_topk" style="margin-top: 12px;">
+                                <small>Max Entries to Inject: <span id="vecthare_topk_value">3</span></small>
+                            </label>
+                            <input id="vecthare_topk" type="range" class="vecthare-slider" min="1" max="500" step="1" />
+                            <small class="vecthare_hint">Total across stable lore, new lore and recalled chat messages. World Info has separate limits.</small>
+
+                            <label for="vecthare_candidate_k" style="margin-top: 12px;">
+                                <small>Qdrant Candidates: <span id="vecthare_candidate_k_value">23</span></small>
+                            </label>
+                            <input id="vecthare_candidate_k" type="range" class="vecthare-slider" min="1" max="500" step="1" />
+                            <small class="vecthare_hint">Candidates per collection before filtering. The minimum is Max Entries to Inject. The backend may fetch more for scoring.</small>
 
                             <label style="margin-top: 16px;">
                                 <small>Injection Position</small>
@@ -613,6 +614,7 @@ export function getSettingsHtml() {
                                             <input id="vecthare_max_entries" type="number" class="vecthare-input" min="1" max="9999" />
                                         </div>
                                     </div>
+                                    <small class="vecthare_hint">Enable this option to include entries already activated by keywords. Top-K still limits each lorebook, and Max Entries limits the total across lorebooks.</small>
                                 </div>
                             </div>
                         </div>

@@ -21,6 +21,8 @@ vi.mock('../core/../../../../extensions.js', () => ({
 vi.mock('../core/../../../../../script.js', () => ({
     setExtensionPrompt: vi.fn(),
     getCurrentChatId: vi.fn(() => 'chat123'),
+    eventSource: { on: vi.fn() },
+    event_types: { WORLDINFO_ENTRIES_LOADED: 'loaded', WORLDINFO_SCAN_DONE: 'scan' },
 }));
 
 vi.mock('../core/core-vector-api.js', () => {
@@ -44,20 +46,17 @@ vi.mock('../core/collection-metadata.js', () => ({
     isCollectionEnabled: vi.fn(),
     shouldCollectionActivate: vi.fn(),
     applyChatCollectionPolicy: vi.fn((ids) => ids),
+    getChatCollectionPolicy: vi.fn(() => ({ selectedCollections: [] })),
 }));
 
-vi.mock('../core/collection-ids.js', () => ({
+vi.mock('../core/collection-ids.js', async importOriginal => ({
+    ...await importOriginal(),
     parseRegistryKey: vi.fn((key) => ({
         backend: 'standard',
         source: 'local',
         collectionId: key.split(':').pop() || key,
     })),
     buildLorebookCollectionId: vi.fn((name, scope) => `lorebook_${scope}_${name}`),
-}));
-
-vi.mock('../core/constants.js', async importOriginal => ({
-    ...await importOriginal(),
-    EXTENSION_PROMPT_TAG: 'vecthare_world_info',
 }));
 
 vi.mock('../core/conditional-activation.js', () => ({
@@ -73,9 +72,9 @@ vi.mock('../core/../../../../world-info.js', () => ({
 }));
 
 import { getContext } from '../core/../../../../extensions.js';
-import { setExtensionPrompt, getCurrentChatId } from '../core/../../../../../script.js';
+import { setExtensionPrompt, getCurrentChatId, eventSource } from '../core/../../../../../script.js';
 import { queryCollection } from '../core/core-vector-api.js';
-import { getCollectionMeta, isCollectionEnabled, shouldCollectionActivate, applyChatCollectionPolicy } from '../core/collection-metadata.js';
+import { getCollectionMeta, isCollectionEnabled, shouldCollectionActivate, applyChatCollectionPolicy, getChatCollectionPolicy } from '../core/collection-metadata.js';
 import { parseRegistryKey, buildLorebookCollectionId } from '../core/collection-ids.js';
 import { buildSearchContext } from '../core/conditional-activation.js';
 import { loadWorldInfo } from '../core/../../../../world-info.js';
@@ -87,6 +86,7 @@ import {
     getLorebookVectorStats,
     enhanceWorldInfoEntriesUI,
     initializeWorldInfoIntegration,
+    beginWorldInfoScan,
     applySemanticEntriesToPrompt,
     normalizeActiveLorebookEntries,
 } from '../core/world-info-integration.js';
@@ -191,7 +191,7 @@ describe('getSemanticWorldInfoEntries', () => {
         expect(result[0].vectorActivated).toBe(true);
     });
 
-    it('widens the Qdrant query to Max Entries when all entries are enabled', async () => {
+    it('widens the Qdrant query for all entries but still caps the top live hits per lorebook', async () => {
         const settings = {
             enabled_world_info: true,
             world_info_enabled_for_all: true,
@@ -205,11 +205,14 @@ describe('getSemanticWorldInfoEntries', () => {
             metadata: Array.from({ length: 15 }, (_, index) => ({
                 uid: index + 1,
                 text: `Entry ${index + 1}`,
-                score: 0.9,
+                score: (index + 1) / 15,
             })),
         });
+        loadWorldInfo.mockResolvedValue({
+            entries: Object.fromEntries([10, 11, 12, 13, 14].map(uid => [uid, { uid, content: `Live ${uid}`, disable: uid === 14 }])),
+        });
 
-        const entries = await getSemanticWorldInfoEntries(['all fifteen topics'], [], settings);
+        const entries = await getSemanticWorldInfoEntries(['all fifteen topics'], [{ uid: 13 }], settings);
 
         expect(queryCollection).toHaveBeenCalledWith(
             'lorebook_global_test',
@@ -217,7 +220,35 @@ describe('getSemanticWorldInfoEntries', () => {
             15,
             settings,
         );
-        expect(entries).toHaveLength(15);
+        expect(entries.map(entry => entry.uid)).toEqual([13, 12, 11]);
+    });
+
+    it('shares the per-book cap across indexes and applies the overall cap in score order', async () => {
+        const settings = {
+            ...liveSettings,
+            world_info_top_k: 2,
+            world_info_max_entries: 3,
+            vecthare_collection_registry: ['lorebook_one_old', 'lorebook_one_new', 'lorebook_two'],
+        };
+        getCollectionMeta.mockImplementation(id => ({ sourceName: id.includes('one') ? 'One' : 'Two' }));
+        queryCollection
+            .mockResolvedValueOnce({ metadata: [{ uid: 1, score: 0.96 }, { uid: 2, score: 0.95 }] })
+            .mockResolvedValueOnce({ metadata: [{ uid: '1', score: 0.99 }, { uid: 3, score: 0.93 }] })
+            .mockResolvedValueOnce({ metadata: [{ uid: 1, score: 0.91 }, { uid: 2, score: 0.90 }] });
+
+        const entries = await getSemanticWorldInfoEntries(['query'], [], settings);
+        expect(entries.map(entry => entry.score)).toEqual([0.99, 0.95, 0.91]);
+    });
+
+    it('filters active UIDs within the matching lorebook before filling its slots', async () => {
+        const settings = { ...liveSettings, world_info_top_k: 1 };
+        queryCollection.mockResolvedValue({
+            metadata: [{ uid: 1, score: 0.96 }, { uid: 2, score: 0.95 }, { uid: 3, score: 0.90 }],
+        });
+        const active = [{ world: 'Test Lorebook', uid: '1' }, { world: 'Other', uid: 2 }];
+
+        const entries = await getSemanticWorldInfoEntries(['query'], active, settings);
+        expect(entries.map(entry => entry.uid)).toEqual([2]);
     });
 
     it('should filter entries below threshold', async () => {
@@ -463,6 +494,17 @@ describe('getSemanticWorldInfoEntries', () => {
         );
         expect(queryCollection).toHaveBeenCalledTimes(1);
         expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings);
+    });
+
+    it('includes manually selected lorebooks missing from the registry', async () => {
+        getChatCollectionPolicy.mockReturnValueOnce({ selectedCollections: ['lorebook_manual', 'vecthare_document_lorebook_notes'] });
+        queryCollection.mockResolvedValue({ metadata: [] });
+        const settings = { ...liveSettings, vecthare_collection_registry: [] };
+
+        await getSemanticWorldInfoEntries(['query'], [], settings);
+
+        expect(queryCollection).toHaveBeenCalledOnce();
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_manual', 'query', 3, settings);
     });
 
     it('should suppress other lorebooks when an exclusive lorebook passes activation', async () => {
@@ -814,6 +856,37 @@ describe('initializeWorldInfoIntegration', () => {
         expect(window.VectHare_WorldInfo.getVectorStats).toBe(getLorebookVectorStats);
         expect(window.VectHare_WorldInfo.enhanceEntriesUI).toBe(enhanceWorldInfoEntriesUI);
     });
+
+    it('runs once after the final scan or an empty native lore set, never on preloads', async () => {
+        const settings = { enabled_world_info: true, vecthare_collection_registry: ['lorebook_test'] };
+        getContext.mockReturnValue({ chat: [{ mes: 'query' }] });
+        isCollectionEnabled.mockReturnValue(true);
+        shouldCollectionActivate.mockResolvedValue(true);
+        getCollectionMeta.mockReturnValue({ sourceName: 'Test' });
+        loadWorldInfo.mockResolvedValue({ entries: { 1: { uid: 1, content: 'Test entry' } } });
+        queryCollection.mockResolvedValue({ metadata: [{ uid: 1, score: 0.8 }] });
+        expect(initializeWorldInfoIntegration(settings)).toBe(true);
+        const { loaded, scan } = Object.fromEntries(eventSource.on.mock.calls);
+        const empty = { globalLore: [], characterLore: [], chatLore: [], personaLore: [] };
+
+        await loaded(empty);
+        beginWorldInfoScan('quiet');
+        await loaded(empty);
+        beginWorldInfoScan('normal');
+        await loaded({ ...empty, chatLore: [{ uid: 1 }] });
+        await scan({ state: { next: 1 } });
+        expect(queryCollection).not.toHaveBeenCalled();
+
+        await scan({ state: { next: 0 }, activated: { entries: [{ world: 'Test', uid: 1 }] } });
+        expect(queryCollection).toHaveBeenCalledOnce();
+        expect(setExtensionPrompt).toHaveBeenLastCalledWith('vecthare_world_info', '', 0, 2, false);
+
+        beginWorldInfoScan('normal');
+        await loaded(empty);
+        await loaded(empty);
+        expect(queryCollection).toHaveBeenCalledTimes(2);
+        expect(setExtensionPrompt).toHaveBeenLastCalledWith('vecthare_world_info', 'Test entry', 0, 2, false);
+    });
 });
 
 // ============================================================================
@@ -826,6 +899,7 @@ describe('applySemanticEntriesToPrompt', () => {
         isCollectionEnabled.mockReturnValue(true);
         shouldCollectionActivate.mockResolvedValue(true);
         getCollectionMeta.mockReturnValue({ sourceName: 'Test' });
+        loadWorldInfo.mockRejectedValue(new Error('World Info unavailable in default test setup'));
     });
 
     it('clears old prompt content when settings are unavailable', async () => {

@@ -164,7 +164,7 @@ export function checkScoreThreshold(settings) {
  * Check: Insert and query counts
  */
 export function checkInsertQueryCounts(settings) {
-    const insert = settings.top_k ?? settings.insert ?? 3;
+    const insert = settings.final_k ?? settings.top_k ?? settings.insert ?? 3;
     const query = Number(settings.query ?? DEFAULT_QUERY_DEPTH);
 
     if (insert < 1 || !Number.isInteger(query) || query < 1 || query > MAX_QUERY_DEPTH) {

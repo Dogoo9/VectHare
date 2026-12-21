@@ -387,7 +387,7 @@ describe('StandardBackend', () => {
             expect(result.col2).toBeDefined();
         });
 
-        it('should fallback to individual queries on multi-query failure', async () => {
+        it('preserves Top K and an explicit zero threshold on multi-query fallback', async () => {
             // First call fails (multi-query)
             fetchMock
                 .mockResolvedValueOnce(mockFetchError(404, 'Not Found'))
@@ -399,12 +399,17 @@ describe('StandardBackend', () => {
                 ['col1', 'col2'],
                 'search',
                 5,
-                0.25,
+                0,
                 defaultSettings
             );
 
             expect(result.col1).toBeDefined();
             expect(result.col2).toBeDefined();
+            expect(fetchMock).toHaveBeenCalledTimes(3);
+            for (const [, request] of fetchMock.mock.calls.slice(1)) {
+                expect(JSON.parse(request.body)).toMatchObject({ topK: 5, threshold: 0 });
+            }
+            expect(defaultSettings.score_threshold).toBe(0.25);
         });
 
         it('limits concurrency while falling back to individual queries', async () => {

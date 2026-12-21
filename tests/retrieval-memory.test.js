@@ -82,21 +82,61 @@ describe('search queries', () => {
 
 describe('sticky lore', () => {
     it('reinjects identical sorted text until history is rewritten', async () => {
+        const settings = { ...base, top_k: 3 };
         queryMultipleCollections.mockResolvedValue(lore([[2, 0.9], [1, 0.8]]));
-        await generate();
+        await generate(settings);
         const first = prompts['3_vecthare'].value;
         expect(first.indexOf('Lore 1')).toBeLessThan(first.indexOf('Lore 2'));
 
         queryMultipleCollections.mockResolvedValue(lore([[3, 0.99], [1, 0.8]]));
         context.chat.push({ is_user: false, mes: 'reply two' }, { is_user: true, mes: 'third' });
-        await generate();
+        await generate(settings);
         expect(prompts['3_vecthare'].value).toBe(first);
         expect(prompts['3_vecthare_delta']).toMatchObject({ value: 'Lore 3', position: 1, depth: 0 });
 
         context.chat[0].is_system = true;
-        await generate();
+        await generate(settings);
         expect(prompts['3_vecthare'].value).toContain('Lore 3');
         expect(prompts['3_vecthare_delta'].value).toBe('');
+    });
+
+    it('counts the cached block towards Top K and makes room for a new exact match', async () => {
+        queryMultipleCollections.mockResolvedValue(lore([[1, 0.9], [2, 0.8]]));
+        await generate();
+        queryMultipleCollections.mockResolvedValue(lore([[3, 0.99], [4, 0.98]]));
+        await generate();
+        expect(prompts['3_vecthare'].value).toContain('Lore 1');
+        expect(prompts['3_vecthare'].value).toContain('Lore 2');
+        expect(prompts['3_vecthare_delta'].value).toBe('');
+
+        queryMultipleCollections.mockResolvedValue({ lore: { hashes: [3, 4], metadata: [
+            { ...hit(3, 0.1), keywords: ['second'] }, hit(4, 0.98),
+        ] } });
+        await generate();
+        expect(prompts['3_vecthare'].value).toBe('Lore 1');
+        expect(prompts['3_vecthare_delta'].value).toBe('Lore 3');
+    });
+
+    it('shares the lore token budget between cached and new entries', async () => {
+        const settings = { ...base, lore_max_tokens: 3 };
+        queryMultipleCollections.mockResolvedValue(lore([[1, 0.9]]));
+        await generate(settings);
+        queryMultipleCollections.mockResolvedValue(lore([[2, 0.95]]));
+        await generate(settings);
+        expect(prompts['3_vecthare'].value).toBe('Lore 1');
+        expect(prompts['3_vecthare_delta'].value).toBe('');
+    });
+
+    it('clears every old position and World Info block even on a quiet turn', async () => {
+        prompts['3_vecthare_pos12'] = { value: 'old' };
+        prompts['3_vecthare'] = { value: 'old' };
+        prompts.vecthare_world_info = { value: 'old' };
+        prompts.unrelated = { value: 'keep' };
+        await rearrangeChat(context.chat, base, 'quiet');
+        expect(prompts['3_vecthare_pos12'].value).toBe('');
+        expect(prompts['3_vecthare'].value).toBe('');
+        expect(prompts.vecthare_world_info.value).toBe('');
+        expect(prompts.unrelated.value).toBe('keep');
     });
 
     it('does not age on regenerate but refreshes after the turn limit', async () => {
@@ -148,6 +188,35 @@ describe('chat recall', () => {
         expect(prompts['3_vecthare'].value).toBe('Lore 1');
         expect(prompts['3_vecthare_recall']).toMatchObject({ position: 1, depth: 0 });
         expect(prompts['3_vecthare_recall'].value).toContain('the hidden promise');
+    });
+
+    it.each([true, false])('shares Top K with recall when sticky lore is %s', async sticky_lore => {
+        context.chat = [ghost('hidden'), { is_user: true, mes: 'remember?' }];
+        const chatId = getChatCollectionId();
+        const settings = { ...base, chat_recall_enabled: true, sticky_lore, final_k: 1 };
+        queryMultipleCollections.mockResolvedValue(lore([[1, 0.8]]));
+        await generate(settings);
+        expect(prompts['3_vecthare'].value).toBe('Lore 1');
+        queryMultipleCollections.mockResolvedValue({
+            ...lore([[1, 0.8]]),
+            [chatId]: { hashes: [getStringHash('hidden')], metadata: [{ text: 'stored', score: 0.9 }] },
+        });
+        await generate(settings);
+        expect(prompts['3_vecthare'].value).toBe('');
+        expect(prompts['3_vecthare_delta'].value).toBe('');
+        expect(prompts['3_vecthare_recall'].value).toContain('hidden');
+        expect(window.VectHare_LastSearch.settings.topK).toBe(1);
+    });
+
+    it('keeps recall within Top K when a named entry exceeds the lore token limit', async () => {
+        context.chat = [ghost('hidden'), { is_user: true, mes: 'Mara' }];
+        queryMultipleCollections.mockResolvedValue({
+            lore: { hashes: [1], metadata: [{ ...hit(1, 0.5), keywords: ['Mara'] }] },
+            [getChatCollectionId()]: { hashes: [getStringHash('hidden')], metadata: [{ text: 'stored', score: 0.9 }] },
+        });
+        await generate({ ...base, chat_recall_enabled: true, lore_max_tokens: 1 });
+        expect(prompts['3_vecthare'].value).toBe('Lore 1');
+        expect(prompts['3_vecthare_recall'].value).toContain('hidden');
     });
 
     it('never searches this chat with the memory, which would recall what it already summarizes', async () => {

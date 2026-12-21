@@ -25,6 +25,7 @@ import { getChunkingStrategies } from '../core/content-types.js';
 import { bindAlternativeEndpointControls } from './endpoint-presets.js';
 import { configureLogger, logger } from '../utils/logger.js';
 import { normalizeQueryDepth } from '../core/constants.js';
+import { resolveRetrievalBudgets } from '../core/retrieval-budget.js';
 import { getSettingsHtml } from './settings-template.js';
 import { applySettingsSnapshot } from './settings-store.js';
 import { initializeDiagnosticsModal } from './diagnostics-modal.js';
@@ -757,34 +758,31 @@ function bindSettingsEvents(settings, callbacks) {
         });
     $('#vecthare_query_depth_value').text(settings.query);
 
-    // Top K - number of results retrieved per collection (top-K)
-    $('#vecthare_topk')
-        .val((settings.top_k ?? settings.insert) || 3)
-        .on('input', function() {
-            const value = parseInt($(this).val());
-            const safeValue = isNaN(value) ? (settings.insert || 3) : Math.max(1, Math.min(500, value));
-            $('#vecthare_topk_value').text(safeValue);
-            settings.top_k = safeValue;
-            applySettingsSnapshot(settings);
-            saveSettingsDebounced();
-        });
-    $('#vecthare_topk_value').text((settings.top_k ?? settings.insert) || 3);
+    // Show the same effective limits as retrieval. Changing the output cap
+    // can also change the adaptive candidate count or its allowed range.
+    function syncRetrievalControls() {
+        const { finalK, candidateK, candidateKMax } = resolveRetrievalBudgets(settings);
+        $('#vecthare_topk').val(finalK);
+        $('#vecthare_topk_value').text(finalK);
+        $('#vecthare_candidate_k').attr({ min: finalK, max: candidateKMax }).val(candidateK);
+        $('#vecthare_candidate_k_value').text(candidateK);
+    }
 
-    const defaultCandidateK = Math.min(500, Math.max(
-        ((settings.top_k ?? settings.insert) || 3) * 4,
-        ((settings.top_k ?? settings.insert) || 3) + 20,
-    ));
-    $('#vecthare_candidate_k')
-        .val(settings.candidate_k ?? defaultCandidateK)
-        .on('input', function() {
-            const value = parseInt($(this).val());
-            const safeValue = isNaN(value) ? defaultCandidateK : Math.max(1, Math.min(500, value));
-            $('#vecthare_candidate_k_value').text(safeValue);
-            settings.candidate_k = safeValue;
-            applySettingsSnapshot(settings);
-            saveSettingsDebounced();
-        });
-    $('#vecthare_candidate_k_value').text(settings.candidate_k ?? defaultCandidateK);
+    $('#vecthare_topk').on('input', function() {
+        settings.top_k = this.valueAsNumber;
+        // An explicit slider change replaces any saved final_k override.
+        settings.final_k = null;
+        syncRetrievalControls();
+        applySettingsSnapshot(settings);
+        saveSettingsDebounced();
+    });
+    $('#vecthare_candidate_k').on('input', function() {
+        settings.candidate_k = this.valueAsNumber;
+        syncRetrievalControls();
+        applySettingsSnapshot(settings);
+        saveSettingsDebounced();
+    });
+    syncRetrievalControls();
 
     // World Info Integration settings
     $('#vecthare_enabled_world_info')
