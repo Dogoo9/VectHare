@@ -55,6 +55,7 @@ export function createDebugData() {
         collectionId: null,
         collectionsQueried: [],
         collectionDecisions: [],
+        exclusions: [],
         settings: {},
         stages: {
             initial: [],
@@ -476,6 +477,7 @@ function renderStageChunks(chunks, stageName, data) {
         `;
     }
 
+    const exclusions = getExclusions(data);
     let html = '<div class="vecthare-debug-chunks-list">';
 
     chunks.forEach((chunk, idx) => {
@@ -503,7 +505,7 @@ function renderStageChunks(chunks, stageName, data) {
         const scoreBreakdown = buildScoreBreakdown(chunk);
 
         // Check if this chunk was excluded in later stages
-        const wasExcluded = getExclusionStatus(chunk, stageName, data);
+        const wasExcluded = exclusions.get(chunkKey(chunk))?.label;
 
         // Build score display - hybrid vs standard
         const isHybrid = chunk.hybridSearch || (chunk.vectorScore !== undefined && chunk.textScore !== undefined);
@@ -653,66 +655,50 @@ function renderStageChunks(chunks, stageName, data) {
     return html;
 }
 
-/**
- * Determines why a chunk was excluded
- */
-function getExclusionStatus(chunk, currentStage, data) {
-    // Check each stage in order to find where it was dropped
-    const threshold = data.settings.threshold || 0;
+const exclusionReasons = {
+    context: ['Already in chat', 'No change needed. Lower Dedup Depth to allow older messages to resurface.'],
+    text: ['Duplicate text', 'Compare the matching entries. Whitespace differences are ignored.'],
+    hash: ['Duplicate hash', 'Check the collection for repeated copies of the same chunk.'],
+    source: ['Same source location', 'Compare the source indexes. Reindex the collection if an older edit is still present.'],
+    tokens: ['Lore token limit', 'Raise Lore Token Limit or shorten the entry.'],
+    topK: ['Top K limit reached', 'Raise Max Entries to Inject to allow more results.'],
+    deltaCount: ['New lore count limit', 'Turn off Keep Retrieved Lore Stable to refresh all lore each turn.'],
+    deltaTokens: ['New lore token limit', 'Raise New Lore Per Turn Limit.'],
+    recallCount: ['Recall count limit', 'Check the chat_recall_k setting.'],
+    recallSource: ['No unique hidden message', 'Check whether the original message was edited, deleted or already visible.'],
+    recallChars: ['Recall character limit', 'Raise Recalled Messages Limit.'],
+    threshold: ['Below threshold', 'Lower Score Threshold to include weaker matches.'],
+    decay: ['Lost to temporal decay', 'Review the temporal decay settings.'],
+    group: ['Exclusive group', 'Review the group membership and the score of the winning chunk.'],
+    sticky: ['Already in stable lore', 'The cached block already contains this text.'],
+    unknown: ['Reason unavailable', 'Check the trace for group filtering or summary expansion. Run a new search if this report predates detailed tracking.'],
+};
 
-    // If we're looking at initial chunks, check what happened to them
-    if (currentStage === 'initial') {
-        // First check: did it pass threshold?
-        const passedThreshold = (chunk.score || 0) >= threshold;
-        if (!passedThreshold) {
-            return 'Below threshold';
-        }
+function chunkKey(chunk) {
+    return JSON.stringify([chunk.collectionId, String(chunk.hash)]);
+}
 
-        // Check if in afterThreshold stage
-        const inAfterThreshold = data.stages.afterThreshold?.some(c => c.hash === chunk.hash);
-        if (data.stages.afterThreshold && !inAfterThreshold) {
-            return 'Below threshold';
-        }
-
-        // Check if in afterDecay
-        const inAfterDecay = data.stages.afterDecay?.some(c => c.hash === chunk.hash);
-        if (!inAfterDecay) {
-            return 'Lost to decay';
-        }
-
-        // Check if in afterConditions
-        const inAfterConditions = data.stages.afterConditions?.some(c => c.hash === chunk.hash);
-        if (!inAfterConditions) {
-            return 'Failed conditions';
-        }
-
-        // Check if injected
-        const inInjected = data.stages.injected?.some(c => c.hash === chunk.hash);
-        if (!inInjected) {
-            return 'Not injected';
-        }
+// Match by collection as different collections can reuse a hash. Never infer
+// an exhausted budget from the difference between two stage counts.
+function getExclusions(data) {
+    const { initial, injected, afterThreshold, afterDecay } = data.stages;
+    const kept = new Set(injected.map(chunkKey));
+    const decisions = new Map((data.exclusions || []).map(row => [chunkKey(row), row]));
+    const passedThreshold = new Set(afterThreshold.map(chunkKey));
+    const survived = new Set(afterDecay.map(chunkKey));
+    const excluded = new Map();
+    for (const chunk of initial) {
+        const key = chunkKey(chunk);
+        if (kept.has(key)) continue;
+        const decision = decisions.get(key);
+        let reason = decision?.reason;
+        if (!reason && !passedThreshold.has(key) && chunk.score < data.settings.threshold) reason = 'threshold';
+        if (!reason && passedThreshold.has(key) && !survived.has(key)) reason = 'decay';
+        const [label, fix] = exclusionReasons[reason] ?? exclusionReasons.unknown;
+        const detail = decision?.detail ? ` — ${decision.detail}` : '';
+        excluded.set(key, { label, fix, description: `${chunk.collectionId || data.collectionId} #${chunk.hash}${detail}` });
     }
-
-    // For other stages, check forward
-    if (currentStage === 'afterThreshold' || currentStage === 'afterDecay') {
-        const inAfterConditions = data.stages.afterConditions?.some(c => c.hash === chunk.hash);
-        if (!inAfterConditions) {
-            return 'Failed conditions';
-        }
-        const inInjected = data.stages.injected?.some(c => c.hash === chunk.hash);
-        if (!inInjected) {
-            return 'Not injected';
-        }
-    }
-
-    if (currentStage === 'afterConditions') {
-        const inInjected = data.stages.injected?.some(c => c.hash === chunk.hash);
-        if (!inInjected) {
-            return 'Not injected';
-        }
-    }
-
-    return null;
+    return excluded;
 }
 
 /**
@@ -962,7 +948,6 @@ function renderCriticalFailure(data) {
 function diagnosePipeline(data) {
     const diagnosis = [];
     const threshold = data.settings.threshold || 0;
-    const topK = data.settings.topK || 10;
     const temporalDecay = data.settings.temporal_decay;
 
     // Step 1: Initial Vector Search
@@ -1169,62 +1154,14 @@ function diagnosePipeline(data) {
     const injected = data.stages.injected;
     const injectedCount = injected.length;
 
-    // Find chunks that passed conditions but weren't injected
-    const notInjected = afterConditions.filter(chunk => {
-        return !injected.some(ic => ic.hash === chunk.hash);
-    });
-
-    // Get skipped duplicates count from stats
-    const skippedDuplicates = data.stats?.skippedDuplicates || 0;
-
-    if (injectedCount === 0 && afterConditionsCount > 0) {
-        if (topK === 0) {
-            diagnosis.push({
-                label: 'Injection',
-                detail: `${afterConditionsCount} chunks ready but Top K is set to 0.`,
-                fix: `Set Top K to at least 1. Currently Top K = 0 which means no chunks will ever be injected.`,
-                isCause: true,
-                isOk: false
-            });
-        } else if (skippedDuplicates > 0 && skippedDuplicates >= afterConditionsCount) {
-            // All chunks were already in context - this is actually fine, not a failure
-            diagnosis.push({
-                label: 'Injection',
-                detail: `All ${afterConditionsCount} retrieved chunks are already in current chat context.`,
-                fix: `This is normal! The relevant content is already in your recent messages, so no injection was needed. RAG will inject when older/forgotten content becomes relevant.`,
-                isCause: false,
-                isOk: true
-            });
-        } else {
-            // No specific failure reason tracked - this shouldn't happen
-            diagnosis.push({
-                label: 'Injection',
-                detail: `${afterConditionsCount} chunks passed all filters but none were injected. No specific reason was recorded.`,
-                fix: `This may be a bug. Open DevTools (F12) → Console tab, look for "VectHare" errors, and report the issue with console output.`,
-                isCause: true,
-                isOk: false
-            });
-        }
-    } else if (notInjected.length > 0) {
-        // Some chunks not injected - explain why
-        const reasons = [];
-        if (skippedDuplicates > 0) reasons.push(`${skippedDuplicates} already in context`);
-        const hitTopK = notInjected.length - skippedDuplicates;
-        if (hitTopK > 0) reasons.push(`${hitTopK} hit Top K limit`);
-        const reason = reasons.length > 0 ? reasons.join(', ') : `hit Top K limit (${topK})`;
-
+    const exclusions = [...getExclusions(data).values()];
+    if (exclusions.length && !injectedCount) {
         diagnosis.push({
             label: 'Injection',
-            detail: `${injectedCount}/${afterConditionsCount} injected. ${notInjected.length} not injected: ${reason}.`,
-            isCause: false,
-            isOk: true
-        });
-    } else if (afterConditionsCount > 0) {
-        diagnosis.push({
-            label: 'Injection',
-            detail: `All ${injectedCount} chunks injected successfully.`,
-            isCause: false,
-            isOk: true
+            detail: [...new Set(exclusions.map(row => row.label))].join(', '),
+            fix: 'See Exclusion Analysis for each affected chunk and the relevant settings.',
+            isCause: true,
+            isOk: false,
         });
     }
 
@@ -1255,85 +1192,33 @@ function truncateText(text, maxLength) {
  * Renders analysis of why chunks were excluded
  */
 function renderExcludedAnalysis(data) {
-    const initial = data.stages.initial;
-    const injected = data.stages.injected;
-    const excluded = initial.filter(c => !injected.some(i => i.hash === c.hash));
+    const excluded = getExclusions(data);
+    if (!excluded.size) return '';
 
-    if (excluded.length === 0) {
-        return '';
+    const groups = new Map();
+    for (const { label, fix, description } of excluded.values()) {
+        if (!groups.has(label)) groups.set(label, { fix, rows: [] });
+        groups.get(label).rows.push(description);
     }
-
-    // Categorize exclusions
-    const belowThreshold = excluded.filter(c => c.score < (data.settings.threshold || 0));
-    const lostToDecay = excluded.filter(c => {
-        const inDecay = data.stages.afterDecay.some(d => d.hash === c.hash);
-        return !inDecay && c.score >= (data.settings.threshold || 0);
-    });
-    const failedConditions = excluded.filter(c => {
-        const inDecay = data.stages.afterDecay.some(d => d.hash === c.hash);
-        const inConditions = data.stages.afterConditions.some(d => d.hash === c.hash);
-        return inDecay && !inConditions;
-    });
-    const limitExceeded = excluded.filter(c => {
-        const inConditions = data.stages.afterConditions.some(d => d.hash === c.hash);
-        const inInjected = data.stages.injected.some(d => d.hash === c.hash);
-        return inConditions && !inInjected;
-    });
-
     return `
         <div class="vecthare-debug-card vecthare-debug-exclusions">
             <div class="vecthare-debug-card-header">
                 <i class="fa-solid fa-filter-circle-xmark"></i>
                 <span>Exclusion Analysis</span>
-                <span class="vecthare-debug-exclusion-count">${excluded.length} chunks excluded</span>
+                <span class="vecthare-debug-exclusion-count">${excluded.size} excluded</span>
             </div>
             <div class="vecthare-debug-card-body">
-                <div class="vecthare-debug-exclusion-categories">
-                    ${belowThreshold.length > 0 ? `
-                        <div class="vecthare-debug-exclusion-category">
-                            <div class="vecthare-debug-exclusion-icon vecthare-debug-exclusion-threshold">
-                                <i class="fa-solid fa-less-than"></i>
-                            </div>
-                            <div class="vecthare-debug-exclusion-info">
-                                <strong>${belowThreshold.length}</strong> below threshold
-                                <small>Score < ${data.settings.threshold}</small>
-                            </div>
+                ${[...groups].map(([label, { fix, rows }]) => `
+                    <div class="vecthare-debug-exclusion-category">
+                        <div class="vecthare-debug-exclusion-info">
+                            <strong>${rows.length} · ${label}</strong>
+                            <small>${fix}</small>
+                            <details>
+                                <summary>Show affected chunks</summary>
+                                ${rows.map(row => `<div>${escapeHtml(row)}</div>`).join('')}
+                            </details>
                         </div>
-                    ` : ''}
-                    ${lostToDecay.length > 0 ? `
-                        <div class="vecthare-debug-exclusion-category">
-                            <div class="vecthare-debug-exclusion-icon vecthare-debug-exclusion-decay">
-                                <i class="fa-solid fa-clock"></i>
-                            </div>
-                            <div class="vecthare-debug-exclusion-info">
-                                <strong>${lostToDecay.length}</strong> lost to temporal decay
-                                <small>Score reduced below threshold</small>
-                            </div>
-                        </div>
-                    ` : ''}
-                    ${failedConditions.length > 0 ? `
-                        <div class="vecthare-debug-exclusion-category">
-                            <div class="vecthare-debug-exclusion-icon vecthare-debug-exclusion-conditions">
-                                <i class="fa-solid fa-code-branch"></i>
-                            </div>
-                            <div class="vecthare-debug-exclusion-info">
-                                <strong>${failedConditions.length}</strong> failed conditions
-                                <small>Chunk conditions not met</small>
-                            </div>
-                        </div>
-                    ` : ''}
-                    ${limitExceeded.length > 0 ? `
-                        <div class="vecthare-debug-exclusion-category">
-                            <div class="vecthare-debug-exclusion-icon vecthare-debug-exclusion-limit">
-                                <i class="fa-solid fa-ban"></i>
-                            </div>
-                            <div class="vecthare-debug-exclusion-info">
-                                <strong>${limitExceeded.length}</strong> hit injection limit
-                                <small>Top K limit reached</small>
-                            </div>
-                        </div>
-                    ` : ''}
-                </div>
+                    </div>`).join('')}
             </div>
         </div>
     `;
@@ -1524,10 +1409,6 @@ function generateDiagnosticDump(data) {
 
     // Injection info - skipped duplicates (chunks already in context)
     const skippedCount = d.stats?.skippedDuplicates || 0;
-    const injectionInfo = skippedCount > 0
-        ? `  ${skippedCount} chunks skipped (already in current chat context)`
-        : '  No chunks skipped';
-
     // Build human-readable dump
     const dump = `VECTHARE DEBUG DUMP
 ${'='.repeat(50)}
@@ -1546,6 +1427,9 @@ PIPELINE RESULTS
   After Decay: ${st.afterDecay?.length || 0} survived
   After Conditions: ${st.afterConditions?.length || 0} passed
   Final Injected: ${st.injected?.length || 0}
+
+EXCLUSION ANALYSIS
+  ${[...getExclusions(data).values()].map(row => `${row.label} — ${row.description}`).join('\n  ') || 'None'}
 
 INITIAL SCORES (top 10)
   ${st.initial?.slice(0, 10).map((c, i) => {
@@ -1573,8 +1457,7 @@ INITIAL SCORES (top 10)
   }).join('\n  ') || 'none'}
 
 INJECTION STATUS
-${injectionInfo}
-  Skipped: ${skippedCount} chunks (already in context)
+  Already in chat: ${skippedCount}
   Injected: ${st.injected?.length || 0} chunks
 
 CHUNK FATES

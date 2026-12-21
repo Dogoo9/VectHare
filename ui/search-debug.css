@@ -509,6 +509,20 @@
     color: #6b7280;
 }
 
+.vecthare-debug-exclusion-category + .vecthare-debug-exclusion-category {
+    margin-top: 10px;
+}
+
+.vecthare-debug-exclusion-info summary {
+    cursor: pointer;
+    margin-top: 6px;
+}
+
+.vecthare-debug-exclusion-info details {
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
 .vecthare-debug-exclusion-info {
     display: flex;
     flex-direction: column;

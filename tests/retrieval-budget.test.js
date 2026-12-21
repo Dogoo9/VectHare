@@ -87,3 +87,21 @@ describe('cross-collection duplicates', () => {
         expect(selectFinalChunks(candidates, 2).map(c => c.id)).toEqual(['first', 'other']);
     });
 });
+
+it('reports the exact duplicate, token budget and count decisions without changing selection', () => {
+    const rows = [
+        { collectionId: 'book', hash: 1, text: 'one', score: 1, metadata: { index: 4 } },
+        { collectionId: 'other', hash: 2, text: ' one ', score: .9 },
+        { collectionId: 'book', hash: 3, text: 'old', score: .8, metadata: { index: 4 } },
+        { collectionId: 'book', hash: 4, text: 'too large', score: .7 },
+        { collectionId: 'book', hash: 5, text: 'two', score: .6 },
+        { collectionId: 'book', hash: 6, text: 'last', score: .5 },
+    ];
+    const onSkip = vi.fn();
+    const selected = selectFinalChunks(rows, 2, { maxTokens: 2, onSkip });
+    expect(selected).toEqual(selectFinalChunks(rows, 2, { maxTokens: 2 }));
+    expect(onSkip.mock.calls.map(([chunk, reason]) => [chunk.hash, reason])).toEqual([
+        [2, 'text'], [3, 'source'], [4, 'tokens'], [6, 'topK'],
+    ]);
+    expect(onSkip.mock.calls[0][2]).toContain('book #1');
+});

@@ -1399,6 +1399,11 @@ async function applyGroupsAndLinksStage(chunks, activeCollections, settings, deb
 
             // Record fates for excluded chunks
             for (const ex of groupResult.debug.excluded) {
+                const loser = allChunksMap.get(String(ex.hash));
+                if (loser) debugData.exclusions.push({
+                    collectionId: loser.collectionId, hash: ex.hash, reason: 'group',
+                    detail: `${ex.groupName} selected #${ex.beatBy}`,
+                });
                 recordChunkFate(debugData, ex.hash, 'groups', 'dropped',
                     `Excluded by group "${ex.groupName}" - beaten by chunk #${String(ex.beatBy).substring(0, 8)}`,
                     { score: ex.score, winnerScore: ex.winnerScore }
@@ -1822,7 +1827,7 @@ function injectChunksIntoPrompt(chunksToInject, settings, debugData) {
  * Picks hidden messages to bring back word for word. The text comes from the
  * live chat, so edited or swiped-away versions can never be injected.
  */
-export function selectRecallChunks(chunks, visibleChat, settings, fullChat = getContext().chat ?? visibleChat) {
+export function selectRecallChunks(chunks, visibleChat, settings, fullChat = getContext().chat ?? visibleChat, onSkip) {
     const messageHash = msg => getStringHash(substituteParams(getTextWithoutAttachments(msg)));
     const visibleHashes = new Set(visibleChat.filter(msg => msg?.mes).map(messageHash));
     const hiddenByHash = new Map();
@@ -1837,11 +1842,20 @@ export function selectRecallChunks(chunks, visibleChat, settings, fullChat = get
     const recalled = [];
     const used = new Set();
     for (const chunk of [...chunks].sort((a, b) => (b.score ?? 0) - (a.score ?? 0))) {
-        if (recalled.length >= limit) break;
+        if (recalled.length >= limit) {
+            onSkip?.(chunk, 'recallCount', `Limit ${limit}`);
+            continue;
+        }
         const source = hiddenByHash.get(String(chunk.hash));
-        if (!source || used.has(source)) continue;
+        if (!source || used.has(source)) {
+            onSkip?.(chunk, 'recallSource');
+            continue;
+        }
         const text = `[Recalled from earlier in this chat — message ${source.index}]\n${substituteParams(source.msg.mes).trim()}`;
-        if (text.length > remainingChars) continue;
+        if (text.length > remainingChars) {
+            onSkip?.(chunk, 'recallChars', `Needs ${text.length} characters, ${remainingChars} remaining`);
+            continue;
+        }
         remainingChars -= text.length;
         used.add(source);
         recalled.push({ ...chunk, text, messageIndex: source.index });
@@ -1889,14 +1903,15 @@ function resolveStickyLore(selected, settings, finalK, activeCollections) {
  * Splits selected chunks into the block that must stay byte-identical, small
  * per-turn additions, and recalled chat messages.
  */
-function planInjection(chunks, chat, settings, finalK, activeCollections) {
+function planInjection(chunks, chat, settings, finalK, activeCollections, onSkip) {
     // Validate recalled messages against live history before they compete for
     // a slot. Their character limit is separate from the lore token limit.
     const recallOn = settings.chat_recall_enabled === true;
-    const recalled = recallOn ? selectRecallChunks(chunks.filter(isRecallChunk), chat, settings) : [];
+    const recalled = recallOn ? selectRecallChunks(chunks.filter(isRecallChunk), chat, settings, undefined, onSkip) : [];
     const ordinary = recallOn ? chunks.filter(chunk => !isRecallChunk(chunk)) : chunks;
     const recallSet = new Set(recalled);
     const budget = {
+        onSkip,
         maxTokens: settings.lore_max_tokens,
         tokenCost: chunk => recallSet.has(chunk) ? 0 : estimateChunkTokens(chunk),
     };
@@ -1916,10 +1931,17 @@ function planInjection(chunks, chat, settings, finalK, activeCollections) {
     let deltaTokens = 0;
     let semanticAdded = 0;
     // A newly named character must appear now, whatever its size.
-    const newLore = lore.filter(chunk => !stableTexts.has(chunk.text)).filter(chunk => {
+    const newLore = lore.filter(chunk => {
+        if (stableTexts.has(chunk.text)) {
+            onSkip(chunk, 'sticky');
+            return false;
+        }
         if (isNamedChunk(chunk)) return true;
         const cost = estimateChunkTokens(chunk);
-        if (semanticAdded >= deltaLimit || (deltaMaxTokens > 0 && deltaTokens + cost > deltaMaxTokens)) return false;
+        if (semanticAdded >= deltaLimit || (deltaMaxTokens > 0 && deltaTokens + cost > deltaMaxTokens)) {
+            onSkip(chunk, semanticAdded >= deltaLimit ? 'deltaCount' : 'deltaTokens');
+            return false;
+        }
         semanticAdded++;
         deltaTokens += cost;
         return true;
@@ -2203,7 +2225,12 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         // The injection limit is deliberately enforced only now, after the last
         // ranking stage. Mandatory/group-linked members consume this same budget.
         const { toInject: freshChunks, skipped: skippedDuplicates } = deduplicateChunks(chunks, chat, settings, debugData);
-        const { stable, delta, recall } = planInjection(freshChunks, chat, settings, finalK, activeCollections);
+        // Keep decisions local to this search. Sticky chunks can outlive a turn.
+        const onSkip = (chunk, reason, detail = '') => {
+            debugData.exclusions.push({ collectionId: chunk.collectionId, hash: chunk.hash, reason, detail });
+        };
+        for (const chunk of skippedDuplicates) onSkip(chunk, 'context');
+        const { stable, delta, recall } = planInjection(freshChunks, chat, settings, finalK, activeCollections, onSkip);
         const chunksToInject = [...stable, ...delta, ...recall];
 
         logger.debug(`[VectHare Deduplication] After deduplication: ${chunksToInject.length} to inject, ${skippedDuplicates.length} skipped`);
@@ -2215,14 +2242,13 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         }
 
         if (chunksToInject.length === 0) {
-            logger.debug('ℹ️ VectHare: All retrieved chunks already in context, nothing to inject');
+            logger.debug('VectHare: No chunks selected for injection');
             logger.debug(`   ${skippedDuplicates.length} chunks were skipped (already in current chat)`);
-            logger.debug('[VectHare] Injection blocked: All retrieved chunks are already present in the current chat context. Adjust temporal decay or query depth if you want older messages.');
             debugData.stages.injected = [];
             debugData.stats.actuallyInjected = 0;
             debugData.stats.skippedDuplicates = skippedDuplicates.length;
             addTrace(debugData, 'injection', 'PIPELINE COMPLETE - NO INJECTION NEEDED', {
-                reason: 'All chunks already in current context',
+                reason: 'No chunks selected for injection',
                 skippedCount: skippedDuplicates.length
             });
             debugData.timings = { totalLatencyMs: performance.now() - retrievalStarted, embeddingLatencyMs: 0, backendLatencyMs, rerankerLatencyMs };

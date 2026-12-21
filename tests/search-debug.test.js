@@ -120,3 +120,36 @@ describe('search failure diagnosis', () => {
         expect(renderFailure().textContent).toContain('Vector search returned no results');
     });
 });
+
+describe('exclusion analysis', () => {
+    it('explains 16 results and 14 injections at Top K 104 without blaming the cap', async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('navigator', { clipboard: { writeText } });
+        data.settings = { topK: 104, threshold: 0.35 };
+        const rows = Array.from({ length: 16 }, (_, hash) => ({ collectionId: 'book', hash, score: 0.8, text: 'entry ' + hash }));
+        rows[15] = { ...rows[15], collectionId: '<img src=x>', hash: 0 };
+        Object.assign(data.stages, { initial: rows, afterConditions: rows, afterThreshold: rows, afterDecay: rows, injected: rows.slice(0, 14) });
+        data.exclusions = [
+            { collectionId: 'book', hash: 14, reason: 'context' },
+            { collectionId: '<img src=x>', hash: 0, reason: 'text', detail: 'Matches book #5' },
+        ];
+        renderFailure();
+        const card = document.querySelector('.vecthare-debug-exclusions');
+        expect(card.textContent).toContain('Already in chat');
+        expect(card.textContent).toContain('Duplicate text');
+        expect(card.textContent).toContain('Matches book #5');
+        expect(card.querySelector('img')).toBeNull();
+        expect(document.body.textContent).not.toContain('Top K limit reached');
+        await copyReport();
+        expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Matches book #5'));
+    });
+
+    it('does not invent a reason for a legacy trace', () => {
+        const rows = [{ hash: 5, text: 'test', score: 0.9 }];
+        Object.assign(data.stages, { initial: rows, afterConditions: rows, afterThreshold: rows, afterDecay: rows });
+        delete data.exclusions;
+        renderFailure();
+        expect(document.body.textContent).toContain('Reason unavailable');
+        expect(document.body.textContent).not.toContain('Top K limit reached');
+    });
+});

@@ -63,7 +63,7 @@ function chunkIdentityKeys(chunk) {
 
 /** Sort, remove duplicate backend rows, and enforce the output budget. */
 export function selectFinalChunks(chunks, finalK, {
-    maxTokens = 0, tokenCost = estimateChunkTokens, priority = () => 0,
+    maxTokens = 0, tokenCost = estimateChunkTokens, priority = () => 0, onSkip,
 } = {}) {
     if (!(finalK > 0)) return [];
     const ranked = [...chunks].sort((a, b) => {
@@ -74,17 +74,30 @@ export function selectFinalChunks(chunks, finalK, {
         return priority(b) - priority(a) || keywordPriority || memoryPriority || (b.score ?? 0) - (a.score ?? 0);
     });
     const selected = [];
-    const seen = new Set();
+    const seen = new Map();
     let tokens = 0;
     for (const chunk of ranked) {
         const identities = chunkIdentityKeys(chunk);
-        if (identities.some(identity => seen.has(identity))) continue;
+        const duplicate = identities.find(identity => seen.has(identity));
+        if (duplicate) {
+            const match = seen.get(duplicate);
+            const kind = duplicate.split(':', 1)[0];
+            onSkip?.(chunk, kind, `Matches ${match.collectionId} #${match.hash}`);
+            continue;
+        }
+        if (selected.length >= finalK) {
+            onSkip?.(chunk, 'topK', `All ${finalK} slots filled`);
+            continue;
+        }
         const cost = tokenCost(chunk);
-        if (maxTokens > 0 && cost > 0 && !isNamedChunk(chunk) && tokens + cost > maxTokens) continue;
+        if (maxTokens > 0 && cost > 0 && !isNamedChunk(chunk) && tokens + cost > maxTokens) {
+            onSkip?.(chunk, 'tokens', `Needs ~${cost} tokens, ${Math.max(0, maxTokens - tokens)} remaining`);
+            continue;
+        }
         tokens += cost;
-        identities.forEach(identity => seen.add(identity));
+        identities.forEach(identity => seen.set(identity, chunk));
         selected.push(chunk);
-        if (selected.length >= finalK) break;
+        if (!onSkip && selected.length >= finalK) break;
     }
     return selected;
 }

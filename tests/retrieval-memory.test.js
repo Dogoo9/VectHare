@@ -33,6 +33,7 @@ vi.mock('../core/core-vector-api.js', () => ({
 
 import { getStringHash } from '../core/../../../../utils.js';
 import { extension_settings } from '../core/../../../../extensions.js';
+import * as searchDebug from '../ui/search-debug.js';
 import { selectFinalChunks } from '../core/retrieval-budget.js';
 import {
     buildKeywordScanText, buildSearchQueries, getChatCollectionId, markMemoryKeywordMatches, queryAndMergeCollections,
@@ -313,4 +314,21 @@ describe('Summaryception memory bridge', () => {
         const chunks = [{ hash: 1, text: 'a'.repeat(400), score: 0.9 }, { hash: 2, text: 'b'.repeat(4000), score: 0.8 }, { hash: 3, text: 'c'.repeat(400), score: 0.7 }];
         expect(selectFinalChunks(chunks, 3, { maxTokens: 250 }).map(chunk => chunk.hash)).toEqual([1, 3]);
     });
+});
+
+it('records the two actual exclusions when 16 hits yield 14 entries under Top K 104', async () => {
+    const capture = vi.spyOn(searchDebug, 'setLastSearchDebug');
+    try {
+        const result = lore(Array.from({ length: 16 }, (_, i) => [i + 1, 0.9]));
+        result.lore.metadata[14].text = 'Lore 1';
+        result.lore.hashes[15] = getStringHash('second');
+        queryMultipleCollections.mockResolvedValue(result);
+        await generate({ ...base, top_k: 104, sticky_lore: false });
+        const [report] = capture.mock.calls[0];
+        expect(report.stages.initial).toHaveLength(16);
+        expect(report.stages.injected).toHaveLength(14);
+        expect(report.exclusions.map(row => row.reason)).toEqual(['context', 'text']);
+    } finally {
+        capture.mockRestore();
+    }
 });
