@@ -349,6 +349,7 @@ function createModalHtml(data, historyIndex = 0) {
 
                     <!-- Excluded Chunks Analysis -->
                     ${renderExcludedAnalysis(data)}
+                    ${renderDedupInspector(data)}
 
                     <!-- Developer Trace Log -->
                     ${renderTraceLog(data)}
@@ -659,7 +660,7 @@ const exclusionReasons = {
     context: ['Already in chat', 'No change needed. Lower Dedup Depth to allow older messages to resurface.'],
     text: ['Duplicate text', 'Compare the matching entries. Whitespace differences are ignored.'],
     hash: ['Duplicate hash', 'Check the collection for repeated copies of the same chunk.'],
-    source: ['Same source location', 'Compare the source indexes. Reindex the collection if an older edit is still present.'],
+    source: ['Same source location', 'Check the matching fields in the Deduplication Inspector below.'],
     tokens: ['Lore token limit', 'Raise Lore Token Limit or shorten the entry.'],
     topK: ['Top K limit reached', 'Raise Max Entries to Inject to allow more results.'],
     deltaCount: ['New lore count limit', 'Turn off Keep Retrieved Lore Stable to refresh all lore each turn.'],
@@ -1222,6 +1223,50 @@ function renderExcludedAnalysis(data) {
             </div>
         </div>
     `;
+}
+
+// Use the keys actually matched during selection, including on cached hits.
+// A displayed fallback index or an equal UID alone does not trigger this rule.
+function renderDedupInspector(data) {
+    if (!data.collisions?.length) return '';
+    const rows = [
+        ['collectionId', 'Collection', c => c.collectionId ?? c.metadata?.collectionId],
+        ['entryName', 'Entry', c => c.metadata?.entryName],
+        ['entryUid', 'Entry UID', c => c.metadata?.entryUid ?? c.metadata?.uid],
+        ['chunkId', 'Chunk ID', c => c.metadata?.chunkId],
+        ['messageId', 'Message ID', c => c.metadata?.messageId],
+        ['index', 'Index', c => c.metadata?.index],
+        ['hash', 'Hash', c => c.hash ?? c.metadata?.hash],
+        ['text', 'Text preview', c => truncateText(c.text ?? c.metadata?.text, 180)],
+    ];
+    const display = value => escapeHtml(String(value == null || value === '' ? '—' : value));
+    return `
+        <div class="vecthare-debug-card vecthare-dedup">
+            <div class="vecthare-debug-card-header">Deduplication Inspector</div>
+            <div class="vecthare-debug-card-body">
+                <small>Highlighted rows triggered the match. Entry UID is shown for comparison. Text matching ignores extra whitespace.</small>
+                ${data.collisions.map(({ skipped, match, fields }, i) => {
+                    const names = fields.map(field => rows.find(row => row[0] === field)[1]);
+                    const indexOnly = fields.length === 1 && fields[0] === 'index';
+                    const otherRules = names.filter((_, j) => fields[j] !== 'index');
+                    return `
+                        <details ${i === 0 ? 'open' : ''}>
+                            <summary>#${display(skipped.hash)} matched #${display(match.hash)} on ${names.join(', ')}</summary>
+                            <table>
+                                <thead><tr><th>Field</th><th>Skipped</th><th>Selected first</th></tr></thead>
+                                <tbody>${rows.map(([field, label, read]) => `
+                                    <tr class="${fields.includes(field) ? 'vecthare-dedup-match' : ''}">
+                                        <th scope="row">${label}${fields.includes(field) ? ' ✓' : ''}</th>
+                                        <td>${display(read(skipped))}</td><td>${display(read(match))}</td>
+                                    </tr>`).join('')}</tbody>
+                            </table>
+                            <p>${indexOnly
+                                ? 'Without the index rule, this pair would be distinct. Other filters and limits still apply.'
+                                : `Without the index rule, this pair would still match on ${otherRules.join(', ')}.`}</p>
+                        </details>`;
+                }).join('')}
+            </div>
+        </div>`;
 }
 
 /**

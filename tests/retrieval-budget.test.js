@@ -105,3 +105,11 @@ it('reports the exact duplicate, token budget and count decisions without changi
     ]);
     expect(onSkip.mock.calls[0][2]).toContain('book #1');
 });
+
+it.each([[4, ['index']], [3, ['messageId', 'index']]])('captures the actual matching rules for message %i', (messageId, fields) => {
+    const match = { collectionId: 'qdrant:model:book', hash: 1, text: 'first', metadata: { entryUid: 0, messageId: 3, index: 0 } };
+    const skipped = { ...match, hash: 2, text: 'second', metadata: { entryUid: 6, messageId, index: 0 } };
+    const onSkip = vi.fn();
+    expect(selectFinalChunks([match, skipped], 5, { onSkip })).toEqual([match]);
+    expect(onSkip).toHaveBeenCalledWith(skipped, 'source', expect.any(String), { match, fields });
+});

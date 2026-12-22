@@ -153,3 +153,21 @@ describe('exclusion analysis', () => {
         expect(document.body.textContent).not.toContain('Top K limit reached');
     });
 });
+
+describe('deduplication inspector', () => {
+    it('compares independent UIDs and shows a zero index as the only matching field', () => {
+        const pair = [
+            { hash: 71, text: 'A map of the river.', metadata: { entryName: 'River', entryUid: 0, index: 0, messageId: 14 } },
+            { hash: 84, text: 'A guide to the <bridge>.', metadata: { entryName: 'Bridge', entryUid: 6, index: 0, messageId: 39 } },
+        ].map(row => ({ ...row, collectionId: 'Atlas', score: 0.9 }));
+        data.collisions = [{ match: pair[0], skipped: pair[1], fields: ['index'] }];
+        Object.assign(data.stages, { initial: pair, afterConditions: pair, afterThreshold: pair, afterDecay: pair, injected: pair.slice(0, 1) });
+        renderFailure();
+        const card = document.querySelector('.vecthare-dedup');
+        expect(card.querySelector('summary').textContent).toContain('#84 matched #71 on Index');
+        expect(card.querySelectorAll('.vecthare-dedup-match')).toHaveLength(1);
+        expect(card.querySelector('.vecthare-dedup-match td').textContent).toBe('0');
+        expect(card.querySelector('bridge')).toBeNull();
+        expect(card.textContent).toContain('this pair would be distinct');
+    });
+});

@@ -2226,7 +2226,11 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         // ranking stage. Mandatory/group-linked members consume this same budget.
         const { toInject: freshChunks, skipped: skippedDuplicates } = deduplicateChunks(chunks, chat, settings, debugData);
         // Keep decisions local to this search. Sticky chunks can outlive a turn.
-        const onSkip = (chunk, reason, detail = '') => {
+        const onSkip = (chunk, reason, detail = '', collision) => {
+            if (collision) {
+                debugData.collisions ??= [];
+                debugData.collisions.push({ skipped: chunk, ...collision });
+            }
             debugData.exclusions.push({ collectionId: chunk.collectionId, hash: chunk.hash, reason, detail });
         };
         for (const chunk of skippedDuplicates) onSkip(chunk, 'context');

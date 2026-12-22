@@ -39,24 +39,24 @@ function chunkIdentityKeys(chunk) {
     const collectionId = String(chunk?.collectionId ?? metadata.collectionId ?? '');
     const keys = [];
     const hash = chunk?.hash ?? metadata.hash;
-    if (hash !== undefined && hash !== null && hash !== '') keys.push(`hash:${collectionId}:${hash}`);
+    if (hash !== undefined && hash !== null && hash !== '') keys.push({ key: `hash:${collectionId}:${hash}`, field: 'hash' });
 
     // Identical content is a duplicate even when hashes differ (edited rows) or
     // when two collections hold the same entry.
     const text = normalizedChunkText(chunk);
-    if (text) keys.push(`text:${text}`);
+    if (text) keys.push({ key: `text:${text}`, field: 'text' });
 
     // A source coordinate catches stale pre-edit and current post-edit rows.
     // Only use an index explicitly supplied in metadata; the retrieval layer's
     // synthesized index=0 fallback is not a safe identity.
     for (const field of ['chunkId', 'messageId']) {
         if (metadata[field] !== undefined && metadata[field] !== null && metadata[field] !== '') {
-            keys.push(`source:${collectionId}:${field}:${metadata[field]}`);
+            keys.push({ key: `source:${collectionId}:${field}:${metadata[field]}`, field });
             break;
         }
     }
     if (Object.prototype.hasOwnProperty.call(metadata, 'index') && metadata.index !== null) {
-        keys.push(`source:${collectionId}:index:${metadata.index}`);
+        keys.push({ key: `source:${collectionId}:index:${metadata.index}`, field: 'index' });
     }
     return keys;
 }
@@ -78,11 +78,12 @@ export function selectFinalChunks(chunks, finalK, {
     let tokens = 0;
     for (const chunk of ranked) {
         const identities = chunkIdentityKeys(chunk);
-        const duplicate = identities.find(identity => seen.has(identity));
+        const duplicate = identities.find(({ key }) => seen.has(key));
         if (duplicate) {
-            const match = seen.get(duplicate);
-            const kind = duplicate.split(':', 1)[0];
-            onSkip?.(chunk, kind, `Matches ${match.collectionId} #${match.hash}`);
+            const match = seen.get(duplicate.key);
+            const kind = duplicate.key.split(':', 1)[0];
+            const fields = identities.filter(({ key }) => seen.get(key) === match).map(item => item.field);
+            onSkip?.(chunk, kind, `Matches ${match.collectionId} #${match.hash} (${fields.join(', ')})`, { match, fields });
             continue;
         }
         if (selected.length >= finalK) {
@@ -95,7 +96,7 @@ export function selectFinalChunks(chunks, finalK, {
             continue;
         }
         tokens += cost;
-        identities.forEach(identity => seen.set(identity, chunk));
+        identities.forEach(({ key }) => seen.set(key, chunk));
         selected.push(chunk);
         if (!onSkip && selected.length >= finalK) break;
     }

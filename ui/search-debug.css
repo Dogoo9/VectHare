@@ -1474,3 +1474,44 @@
         grid-template-columns: 1fr;
     }
 }
+
+/* Deduplication Inspector */
+.vecthare-dedup details {
+    margin-top: 12px;
+    overflow-wrap: anywhere;
+}
+
+.vecthare-dedup summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.vecthare-dedup table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font-size: 0.9em;
+    margin-top: 10px;
+}
+
+.vecthare-dedup th,
+.vecthare-dedup td {
+    text-align: left;
+    vertical-align: top;
+    padding: 7px;
+    border-bottom: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 12%, transparent);
+}
+
+.vecthare-dedup th:first-child {
+    width: 23%;
+}
+
+.vecthare-dedup-match {
+    background: color-mix(in srgb, #efa737 18%, transparent);
+    font-weight: 600;
+}
+
+.vecthare-dedup p {
+    font-size: 0.9em;
+    margin: 10px 0 0;
+}
