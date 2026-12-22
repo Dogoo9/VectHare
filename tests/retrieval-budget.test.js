@@ -68,9 +68,9 @@ describe('retrieval budgets', () => {
 
     it('keeps only the best version of an edited source chunk', () => {
         const candidates = [
-            { id: 'edited', hash: 20, text: 'New text', collectionId: 'docs', score: .95, metadata: { index: 3 } },
-            { id: 'stale', hash: 19, text: 'Old text', collectionId: 'docs', score: .8, metadata: { index: 3 } },
-            { id: 'other', hash: 21, text: 'Another chunk', collectionId: 'docs', score: .7, metadata: { index: 4 } },
+            { id: 'edited', hash: 20, text: 'New text', collectionId: 'docs', score: .95, metadata: { chunkId: 3 } },
+            { id: 'stale', hash: 19, text: 'Old text', collectionId: 'docs', score: .8, metadata: { chunkId: 3 } },
+            { id: 'other', hash: 21, text: 'Another chunk', collectionId: 'docs', score: .7, metadata: { chunkId: 4 } },
         ];
 
         expect(selectFinalChunks(candidates, 2).map(c => c.id)).toEqual(['edited', 'other']);
@@ -90,9 +90,9 @@ describe('cross-collection duplicates', () => {
 
 it('reports the exact duplicate, token budget and count decisions without changing selection', () => {
     const rows = [
-        { collectionId: 'book', hash: 1, text: 'one', score: 1, metadata: { index: 4 } },
+        { collectionId: 'book', hash: 1, text: 'one', score: 1, metadata: { chunkId: 4 } },
         { collectionId: 'other', hash: 2, text: ' one ', score: .9 },
-        { collectionId: 'book', hash: 3, text: 'old', score: .8, metadata: { index: 4 } },
+        { collectionId: 'book', hash: 3, text: 'old', score: .8, metadata: { chunkId: 4 } },
         { collectionId: 'book', hash: 4, text: 'too large', score: .7 },
         { collectionId: 'book', hash: 5, text: 'two', score: .6 },
         { collectionId: 'book', hash: 6, text: 'last', score: .5 },
@@ -110,6 +110,28 @@ it.each([[4, ['index']], [3, ['messageId', 'index']]])('captures the actual matc
     const match = { collectionId: 'qdrant:model:book', hash: 1, text: 'first', metadata: { entryUid: 0, messageId: 3, index: 0 } };
     const skipped = { ...match, hash: 2, text: 'second', metadata: { entryUid: 6, messageId, index: 0 } };
     const onSkip = vi.fn();
-    expect(selectFinalChunks([match, skipped], 5, { onSkip })).toEqual([match]);
+    expect(selectFinalChunks([match, skipped], 5, { onSkip, rules: { dedup_index: true } })).toEqual([match]);
     expect(onSkip).toHaveBeenCalledWith(skipped, 'source', expect.any(String), { match, fields });
+});
+
+describe('configurable deduplication', () => {
+    it.each([
+        ['dedup_hash', { hash: 1 }],
+        ['dedup_text', { text: ' first ' }],
+        ['dedup_entry_uid', { metadata: { entryUid: '0' } }],
+        ['dedup_chunk_id', { metadata: { chunkId: 3 } }],
+        ['dedup_message_id', { metadata: { messageId: 4 } }],
+    ])('can independently disable %s', (key, override) => {
+        const first = { collectionId: 'book', hash: 1, text: 'first', metadata: { entryUid: 0, messageId: 4 } };
+        if (key === 'dedup_chunk_id') first.metadata.chunkId = 3;
+        const second = { collectionId: 'book', hash: 2, text: 'second', ...override };
+        expect(selectFinalChunks([first, second], 2)).toEqual([first]);
+        expect(selectFinalChunks([first, second], 2, { rules: { [key]: false } })).toEqual([first, second]);
+    });
+
+    it('scopes UIDs to the collection and ignores missing indexes', () => {
+        const rows = ['a', 'b'].map(collectionId => ({ collectionId, metadata: { entryUid: 0, index: undefined } }));
+        rows.push({ collectionId: 'a', metadata: { entryUid: 1, index: undefined } });
+        expect(selectFinalChunks(rows, 3, { rules: { dedup_index: true } })).toEqual(rows);
+    });
 });

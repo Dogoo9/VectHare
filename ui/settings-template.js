@@ -449,6 +449,24 @@ export function getSettingsHtml() {
                             <input type="range" id="vecthare_deduplication_depth" class="vecthare-slider" min="0" max="500" step="10" />
                             <small class="vecthare_hint">Recent messages to check for duplicates (0 = check all, lower = allow older content to resurface)</small>
 
+                            <details id="vecthare_dedup_rules" style="margin: 12px 0;">
+                                <summary style="cursor: pointer;">Deduplication rules</summary>
+                                <small class="vecthare_hint">During chat retrieval, any checked match can remove a lower-ranked result. IDs and hashes apply within a collection. Dedup Depth and semantic World Info work separately.</small>
+                                ${[
+                                    ['hash', 'Same hash'],
+                                    ['text', 'Same text across collections (ignore extra whitespace)'],
+                                    ['entry_uid', 'Same lorebook entry UID'],
+                                    ['chunk_id', 'Same chunk ID'],
+                                    ['message_id', 'Same message ID when chunk IDs are absent'],
+                                    ['index', 'Same index (legacy)'],
+                                ].map(([key, label]) => `
+                                    <label class="checkbox_label">
+                                        <input id="vecthare_dedup_${key}" type="checkbox" />
+                                        <span><small>${label}</small></span>
+                                    </label>`).join('')}
+                                <small class="vecthare_hint">Leave index matching off when distinct entries share a position. Changes apply on the next generation.</small>
+                            </details>
+
                             <label for="vecthare_topk" style="margin-top: 12px;">
                                 <small>Max Entries to Inject: <span id="vecthare_topk_value">3</span></small>
                             </label>

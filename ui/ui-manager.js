@@ -25,7 +25,7 @@ import { getChunkingStrategies } from '../core/content-types.js';
 import { bindAlternativeEndpointControls } from './endpoint-presets.js';
 import { configureLogger, logger } from '../utils/logger.js';
 import { normalizeQueryDepth } from '../core/constants.js';
-import { resolveRetrievalBudgets } from '../core/retrieval-budget.js';
+import { dedupDefaults, resolveRetrievalBudgets } from '../core/retrieval-budget.js';
 import { getSettingsHtml } from './settings-template.js';
 import { applySettingsSnapshot } from './settings-store.js';
 import { initializeDiagnosticsModal } from './diagnostics-modal.js';
@@ -717,6 +717,7 @@ function bindSettingsEvents(settings, callbacks) {
         });
 
     for (const [id, key, fallback] of [
+        ...Object.entries(dedupDefaults).map(([key, fallback]) => [`#vecthare_${key}`, key, fallback]),
         ['#vecthare_sticky_lore', 'sticky_lore', true],
         ['#vecthare_chat_recall_enabled', 'chat_recall_enabled', false],
     ]) {

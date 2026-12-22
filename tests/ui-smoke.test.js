@@ -226,3 +226,15 @@ describe('UI smoke test', () => {
         expect(errors).toEqual([]);
     });
 });
+
+it('shows and saves independent deduplication rules with index matching off by default', async () => {
+    const { renderSettings } = await import('../ui/ui-manager.js');
+    const { extension_settings } = await import('../../../../extensions.js');
+    const settings = baseSettings();
+    renderSettings('extensions_settings2', settings, {});
+    expect($('#vecthare_dedup_rules input:checked')).toHaveLength(5);
+    expect($('#vecthare_dedup_index').prop('checked')).toBe(false);
+    $('#vecthare_dedup_index').prop('checked', true).trigger('change');
+    $('#vecthare_dedup_entry_uid').prop('checked', false).trigger('change');
+    expect(extension_settings.vecthare).toMatchObject({ dedup_index: true, dedup_entry_uid: false, dedup_hash: true });
+});

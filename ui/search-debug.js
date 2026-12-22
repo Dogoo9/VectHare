@@ -1244,7 +1244,7 @@ function renderDedupInspector(data) {
         <div class="vecthare-debug-card vecthare-dedup">
             <div class="vecthare-debug-card-header">Deduplication Inspector</div>
             <div class="vecthare-debug-card-body">
-                <small>Highlighted rows triggered the match. Entry UID is shown for comparison. Text matching ignores extra whitespace.</small>
+                <small>Highlighted rows triggered the match. Text matching ignores extra whitespace.</small>
                 ${data.collisions.map(({ skipped, match, fields }, i) => {
                     const names = fields.map(field => rows.find(row => row[0] === field)[1]);
                     const indexOnly = fields.length === 1 && fields[0] === 'index';
@@ -1261,8 +1261,8 @@ function renderDedupInspector(data) {
                                     </tr>`).join('')}</tbody>
                             </table>
                             <p>${indexOnly
-                                ? 'Without the index rule, this pair would be distinct. Other filters and limits still apply.'
-                                : `Without the index rule, this pair would still match on ${otherRules.join(', ')}.`}</p>
+                                ? 'Without the index rule, this pair would be distinct. Uncheck Same index under Deduplication rules.'
+                                : `Review ${otherRules.join(', ')} under Deduplication rules if these are distinct entries.`}</p>
                         </details>`;
                 }).join('')}
             </div>

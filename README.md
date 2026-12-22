@@ -271,6 +271,12 @@ For example, with Top K set to 3, two cached entries and one recalled message fi
 
 Query Depth limits activation checks. Semantic search uses the latest user message and the end of the latest reply separately. World Info has its own query depth.
 
+### Deduplication rules
+
+Expand **Deduplication rules** below **Dedup Depth**. Chat retrieval compares hashes, lorebook entry UIDs, chunk IDs and message IDs within a collection. Message IDs apply to messages without chunk IDs. Equal text also matches across collections after whitespace normalization. Each rule has its own switch.
+
+**Same index (legacy)** defaults to off because separate entries can share a position. Changes apply on the next generation without reindexing. Use **Search Debug → Deduplication Inspector** to compare skipped entries with their matches. These settings leave the visible chat check and semantic World Info scan unchanged.
+
 ### ⏰ Temporal Decay
 | Setting | Description |
 |---------|-------------|

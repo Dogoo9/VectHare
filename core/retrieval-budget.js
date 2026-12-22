@@ -33,37 +33,47 @@ export function isNamedChunk(chunk) {
     return Boolean(chunk?.keywordForceInjected || chunk?.memoryKeywordMatched);
 }
 
-/** Return every identity which proves that two hits are the same stored chunk. */
-function chunkIdentityKeys(chunk) {
-    const metadata = chunk?.metadata || {};
-    const collectionId = String(chunk?.collectionId ?? metadata.collectionId ?? '');
+export const dedupDefaults = {
+    dedup_hash: true,
+    dedup_text: true,
+    dedup_entry_uid: true,
+    dedup_chunk_id: true,
+    dedup_message_id: true,
+    dedup_index: false,
+};
+
+/** Index is a position, so matching it requires explicit opt-in. */
+function chunkIdentityKeys(chunk, rules) {
+    const metadata = chunk.metadata ?? {};
+    const collectionId = chunk.collectionId ?? metadata.collectionId ?? '';
     const keys = [];
-    const hash = chunk?.hash ?? metadata.hash;
-    if (hash !== undefined && hash !== null && hash !== '') keys.push({ key: `hash:${collectionId}:${hash}`, field: 'hash' });
-
-    // Identical content is a duplicate even when hashes differ (edited rows) or
-    // when two collections hold the same entry.
-    const text = normalizedChunkText(chunk);
-    if (text) keys.push({ key: `text:${text}`, field: 'text' });
-
-    // A source coordinate catches stale pre-edit and current post-edit rows.
-    // Only use an index explicitly supplied in metadata; the retrieval layer's
-    // synthesized index=0 fallback is not a safe identity.
-    for (const field of ['chunkId', 'messageId']) {
-        if (metadata[field] !== undefined && metadata[field] !== null && metadata[field] !== '') {
-            keys.push({ key: `source:${collectionId}:${field}:${metadata[field]}`, field });
-            break;
-        }
+    function add(field, value) {
+        if (value == null || String(value).trim() === '') return;
+        const kind = field === 'hash' ? 'hash' : 'source';
+        keys.push({ key: kind + ':' + JSON.stringify([collectionId, field, String(value)]), field });
     }
-    if (Object.prototype.hasOwnProperty.call(metadata, 'index') && metadata.index !== null) {
-        keys.push({ key: `source:${collectionId}:index:${metadata.index}`, field: 'index' });
+
+    if (rules.dedup_hash !== false) add('hash', chunk.hash ?? metadata.hash);
+    if (rules.dedup_text !== false) {
+        const text = normalizedChunkText(chunk);
+        if (text) keys.push({ key: `text:${text}`, field: 'text' });
     }
+    if (rules.dedup_entry_uid !== false) {
+        const lorebook = metadata.contentType === 'lorebook' || chunk.collectionType === 'lorebook';
+        add('entryUid', metadata.entryUid ?? (lorebook ? metadata.uid : null));
+    }
+    if (rules.dedup_chunk_id !== false) add('chunkId', metadata.chunkId);
+    // One message may contain several independently identified chunks.
+    if (rules.dedup_message_id !== false && !String(metadata.chunkId ?? '').trim()) {
+        add('messageId', metadata.messageId);
+    }
+    if (rules.dedup_index === true) add('index', metadata.index);
     return keys;
 }
 
 /** Sort, remove duplicate backend rows, and enforce the output budget. */
 export function selectFinalChunks(chunks, finalK, {
-    maxTokens = 0, tokenCost = estimateChunkTokens, priority = () => 0, onSkip,
+    maxTokens = 0, tokenCost = estimateChunkTokens, priority = () => 0, onSkip, rules = dedupDefaults,
 } = {}) {
     if (!(finalK > 0)) return [];
     const ranked = [...chunks].sort((a, b) => {
@@ -77,7 +87,7 @@ export function selectFinalChunks(chunks, finalK, {
     const seen = new Map();
     let tokens = 0;
     for (const chunk of ranked) {
-        const identities = chunkIdentityKeys(chunk);
+        const identities = chunkIdentityKeys(chunk, rules);
         const duplicate = identities.find(({ key }) => seen.has(key));
         if (duplicate) {
             const match = seen.get(duplicate.key);

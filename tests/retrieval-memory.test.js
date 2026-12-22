@@ -332,3 +332,17 @@ it('records the two actual exclusions when 16 hits yield 14 entries under Top K 
         capture.mockRestore();
     }
 });
+
+it.each([true, false])('keeps separate entries at index zero and respects rule changes with sticky lore %s', async sticky_lore => {
+    const result = lore([[1, 0.9], [2, 0.8]]);
+    result.lore.metadata.forEach((row, i) => Object.assign(row, { entryUid: i, messageId: 20 + i, index: 0 }));
+    queryMultipleCollections.mockResolvedValue(result);
+    const settings = { ...base, sticky_lore };
+    await generate(settings);
+    expect(prompts['3_vecthare'].value).toContain('Lore 1');
+    expect(prompts['3_vecthare'].value).toContain('Lore 2');
+    await generate({ ...settings, dedup_index: true });
+    expect(prompts['3_vecthare'].value).toBe('Lore 1');
+    await generate({ ...settings, dedup_index: false });
+    expect(prompts['3_vecthare'].value).toContain('Lore 2');
+});

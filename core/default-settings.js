@@ -3,6 +3,7 @@
  */
 
 import { extension_prompt_types } from '../../../../../script.js';
+import { dedupDefaults } from './retrieval-budget.js';
 import { DEFAULT_QUERY_DEPTH } from './constants.js';
 import { getDefaultDecaySettings } from './temporal-decay.js';
 
@@ -58,6 +59,7 @@ export const defaultSettings = {
     score_threshold: 0.25,
 
     // Deduplication settings
+    ...dedupDefaults,
     deduplication_depth: 50, // Number of recent messages to check for duplicates (0 = check all)
 
     // Keyword scoring method

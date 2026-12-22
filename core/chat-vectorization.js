@@ -38,7 +38,7 @@ import { createDebugData, setLastSearchDebug, addTrace, recordChunkFate } from '
 import { LRUCache } from '../utils/data-structures.js';
 import '../../../../../script.js'; // side effects only
 import { normalizeQueryDepth, EXTENSION_PROMPT_TAG, WORLD_INFO_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
-import { estimateChunkTokens, isNamedChunk, resolveRetrievalBudgets, selectFinalChunks } from './retrieval-budget.js';
+import { dedupDefaults, estimateChunkTokens, isNamedChunk, resolveRetrievalBudgets, selectFinalChunks } from './retrieval-budget.js';
 import { fuseCollectionResults } from './collection-fusion.js';
 import { configureLogger, logger } from '../utils/logger.js';
 // Import from collection-ids.js - single source of truth for collection ID operations
@@ -1881,6 +1881,7 @@ function resolveStickyLore(selected, settings, finalK, activeCollections) {
         settings.rag_context, settings.rag_xml_tag,
         normalizeQueryDepth(settings.query), settings.query_tail_chars, settings.keyword_scan_messages, settings.embedding_query_prefix,
         settings.summary_context_chars, settings.lore_max_tokens,
+        Object.keys(dedupDefaults).map(key => settings[key] ?? dedupDefaults[key]),
     ]);
     // Counting user messages leaves swipes and regenerates out of the age.
     const userTurns = fullChat.filter(msg => msg?.is_user).length;
@@ -1911,6 +1912,7 @@ function planInjection(chunks, chat, settings, finalK, activeCollections, onSkip
     const ordinary = recallOn ? chunks.filter(chunk => !isRecallChunk(chunk)) : chunks;
     const recallSet = new Set(recalled);
     const budget = {
+        rules: settings,
         onSkip,
         maxTokens: settings.lore_max_tokens,
         tokenCost: chunk => recallSet.has(chunk) ? 0 : estimateChunkTokens(chunk),
@@ -1925,14 +1927,19 @@ function planInjection(chunks, chat, settings, finalK, activeCollections, onSkip
 
     const lore = selected.filter(chunk => !isChatChunk(chunk));
     const cached = resolveStickyLore(lore, settings, finalK, activeCollections);
-    const stableTexts = new Set(cached.map(chunk => chunk.text));
+    // Recognize a cached copy of the same hit without merging distinct
+    // equal-text entries when the user has disabled text matching.
+    const cacheKey = chunk => settings.dedup_text === false
+        ? JSON.stringify([chunk.collectionId, chunk.hash, chunk.text])
+        : chunk.text;
+    const stableKeys = new Set(cached.map(cacheKey));
     const deltaLimit = Math.max(0, Math.trunc(settings.sticky_delta_k ?? 4));
     const deltaMaxTokens = Math.max(0, Math.trunc(settings.sticky_delta_max_tokens ?? 1200));
     let deltaTokens = 0;
     let semanticAdded = 0;
     // A newly named character must appear now, whatever its size.
     const newLore = lore.filter(chunk => {
-        if (stableTexts.has(chunk.text)) {
+        if (stableKeys.has(cacheKey(chunk))) {
             onSkip(chunk, 'sticky');
             return false;
         }
@@ -1952,8 +1959,8 @@ function planInjection(chunks, chat, settings, finalK, activeCollections, onSkip
     // Current named hits and chat messages that won a slot take precedence,
     // then cached lore, then optional semantic additions. Use current keyword
     // flags for cached entries named this turn without reordering the block.
-    const named = new Map(lore.filter(isNamedChunk).map(chunk => [chunk.text, chunk]));
-    const stable = cached.map(chunk => named.get(chunk.text) ?? chunk);
+    const named = new Map(lore.filter(isNamedChunk).map(chunk => [cacheKey(chunk), chunk]));
+    const stable = cached.map(chunk => named.get(cacheKey(chunk)) ?? chunk);
     const current = new Set([...named.values(), ...chatHits, ...recall]);
     const stableSet = new Set(stable);
     const kept = new Set(selectFinalChunks([...stable, ...delta, ...recall], finalK, {
