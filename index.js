@@ -806,9 +806,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             return await getOllamaVector(text, apiUrl, model, keep, directories);
         }
         case 'llamacpp': {
-            const { getLlamaCppVector } = await import('../../src/vectors/llamacpp-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:8080';
-            return await getLlamaCppVector(text, apiUrl, directories);
+            return await embedLlamaCpp(text, req.body?.apiUrl, model, directories);
         }
         case 'bananabread': {
             // Legacy single-item fallback (should normally be handled by batch handler)
@@ -1360,6 +1358,14 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
 // HELPER FUNCTIONS
 // ============================================================================
 
+async function embedLlamaCpp(text, apiUrl, model, directories) {
+    const { getLlamaCppVector } = await import('../../src/vectors/llamacpp-vectors.js');
+    const url = apiUrl || 'http://localhost:8080';
+    // Older SillyTavern builds predate the router model argument.
+    if (getLlamaCppVector.length === 3) return getLlamaCppVector(text, url, directories);
+    return getLlamaCppVector(text, url, model, directories);
+}
+
 /**
  * Get vectra index for a collection
  */
@@ -1414,9 +1420,7 @@ async function getEmbeddingForSource(source, text, model, directories, req) {
             return await getOllamaVector(text, apiUrl, model, keep, directories);
         }
         case 'llamacpp': {
-            const { getLlamaCppVector } = await import('../../src/vectors/llamacpp-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:8080';
-            return await getLlamaCppVector(text, apiUrl, directories);
+            return await embedLlamaCpp(text, req.body?.apiUrl, model, directories);
         }
         case 'bananabread': {
             // BananaBread llama.cpp-compatible endpoint (no model param needed - uses server config)

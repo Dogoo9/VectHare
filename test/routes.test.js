@@ -171,3 +171,27 @@ test('shared routes accept legacy content_type filters and reject unscoped reque
     assert.equal((await call('GET /chunks/:hash', {}, { req })).status, 200);
     assert.deepEqual(get.mock.calls[0].arguments[2], { sourceId: 'chat:a' });
 });
+
+test('llama.cpp queries pass the model and user directories separately', async t => {
+    const { registerHooks } = await import('node:module');
+    if (!registerHooks) return t.skip('Requires Node module hooks');
+    const hooks = registerHooks({
+        resolve(specifier, context, next) {
+            if (specifier !== '../../src/vectors/llamacpp-vectors.js') return next(specifier, context);
+            const source = `export function getLlamaCppVector(text, url, model, directories) {
+                return [text, url, model, directories.root];
+            }`;
+            return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+        },
+    });
+    t.after(() => hooks.deregister());
+    const query = t.mock.method(qdrantBackend, 'queryVectors', async () => []);
+    const hybrid = t.mock.method(qdrantBackend, 'hybridQuery', async () => []);
+    const body = { ...embedded, source: 'llamacpp', searchText: 'hello', apiUrl: 'http://localhost:8081' };
+    const extra = { req: { user: { directories: { root: 'test-user' } } } };
+    for (const [route, mock, model] of [['query', query, 'embed-model'], ['hybrid-query', hybrid, '']]) {
+        const result = await call('POST /chunks/' + route, { ...body, model }, extra);
+        assert.equal(result.status, 200);
+        assert.deepEqual(mock.mock.calls[0].arguments[1], ['prefix: hello', body.apiUrl, model, 'test-user']);
+    }
+});
