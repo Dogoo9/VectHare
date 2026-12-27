@@ -11,6 +11,7 @@
  */
 
 import { extension_settings } from '../../../../extensions.js';
+import { accountsEnabled, currentUser } from '../../../../user.js';
 import { StandardBackend } from './standard.js';
 import { QdrantBackend } from './qdrant.js';
 import { logger } from '../utils/logger.js';
@@ -44,22 +45,19 @@ function normalizeBackendName(backendName) {
         }
         return 'standard';
     }
-    const normalized = BACKEND_ALIASES[backendName] || backendName;
-    return normalized;
+    return Object.hasOwn(BACKEND_ALIASES, backendName) ? BACKEND_ALIASES[backendName] : backendName;
 }
 
-// VEC-25: Multi-backend instance cache with memory leak prevention
-const backendInstances = {};
-const backendHealthStatus = {};
-const backendAccessTimestamps = {}; // Track last access time for LRU eviction
-const backendHealthTimestamps = {}; // VEC-33: Track when health was last verified
-const MAX_CACHED_BACKENDS = 5; // Limit cache size to prevent unbounded growth
-const HEALTH_CACHE_TTL_MS = 60000; // VEC-33: Health cache TTL (60 seconds)
+// One entry per registered backend. Replacing the entry also detaches pending
+// work, so an earlier connection cannot overwrite a newer health check.
+const connections = new Map();
+const HEALTH_CACHE_TTL_MS = 60000;
+const FAILURE_RETRY_MS = 2000;
 
 // VEC-18: Backend metrics tracking for health dashboard
 const backendMetrics = {
     // Per-backend metrics
-    backends: {},
+    backends: Object.create(null),
     // Global metrics
     totalQueries: 0,
     totalInserts: 0,
@@ -196,7 +194,7 @@ export function getBackendMetrics() {
         lastError: backendMetrics.lastError,
         backends: Object.entries(backendMetrics.backends).map(([name, metrics]) => ({
             name,
-            healthy: backendHealthStatus[name] === true,
+            healthy: Boolean(connections.get(name)?.instance),
             lastHealthCheck: metrics.lastHealthCheck,
             queries: metrics.queries,
             inserts: metrics.inserts,
@@ -209,7 +207,7 @@ export function getBackendMetrics() {
             healthChecksPassed: metrics.healthChecksPassed,
             healthChecksFailed: metrics.healthChecksFailed,
         })),
-        activeBackends: Object.keys(backendInstances),
+        activeBackends: Object.keys(BACKENDS).filter(name => connections.get(name)?.instance),
     };
 }
 
@@ -232,134 +230,79 @@ function formatUptime(ms) {
     }
 }
 
-/**
- * VEC-33: Check if health cache is stale (expired TTL)
- * @param {string} backendName - Normalized backend name
- * @returns {boolean} True if cache is stale or doesn't exist
- */
-function isHealthCacheStale(backendName) {
-    const healthTimestamp = backendHealthTimestamps[backendName];
-    if (!healthTimestamp) return true;
-    return (Date.now() - healthTimestamp) > HEALTH_CACHE_TTL_MS;
+// Match QdrantBackend.initialize. Collection, embedding and retrieval settings
+// are sent per operation and can share a connection. Never log this private key.
+function connectionKey(name, settings) {
+    const account = accountsEnabled ? currentUser?.handle ?? null : '';
+    if (name !== 'qdrant') return account;
+    return settings?.qdrant_use_cloud
+        ? JSON.stringify([account, 'cloud', settings.qdrant_url || null, settings.qdrant_api_key || null])
+        : JSON.stringify([account, 'local', settings?.qdrant_host || 'localhost', settings?.qdrant_port || 6333]);
 }
 
-/**
- * Evict least recently used backend if cache is full
- */
-function evictLRUBackendIfNeeded() {
-    const cachedCount = Object.keys(backendInstances).length;
-    if (cachedCount >= MAX_CACHED_BACKENDS) {
-        // Find least recently used backend
-        let oldestBackend = null;
-        let oldestTime = Infinity;
-        for (const [name, timestamp] of Object.entries(backendAccessTimestamps)) {
-            if (timestamp < oldestTime) {
-                oldestTime = timestamp;
-                oldestBackend = name;
-            }
+class BackendChangedError extends Error {}
+
+async function checkConnection(name, entry, settings) {
+    let instance = entry.instance;
+    let failure;
+    try {
+        if (!instance) {
+            instance = new BACKENDS[name]();
+            await instance.initialize(settings);
         }
-        if (oldestBackend) {
-            logger.debug(`VectHare: Evicting LRU backend from cache: ${oldestBackend}`);
-            delete backendInstances[oldestBackend];
-            delete backendHealthStatus[oldestBackend];
-            delete backendAccessTimestamps[oldestBackend];
-            delete backendHealthTimestamps[oldestBackend]; // VEC-33
-        }
+        if (!await instance.healthCheck()) throw new Error(`Backend ${name} failed health check`);
+    } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
     }
+
+    // Similharity has a single active Qdrant connection per user. An old
+    // request must not continue on a different server, even if its check passed.
+    if (connections.get(name) !== entry || connectionKey(name, settings) !== entry.key) {
+        if (connections.get(name) === entry) connections.delete(name);
+        throw new BackendChangedError(`Backend ${name} connection changed during initialization`);
+    }
+
+    entry.checkedAt = Date.now();
+    entry.instance = failure ? null : instance;
+    entry.error = failure;
+    recordHealthCheck(name, !failure);
+    if (failure) {
+        recordError(name, failure);
+        throw failure;
+    }
+    return instance;
 }
 
 /**
- * Initialize a specific backend (caches instances for reuse)
- * @param {string} backendName - 'standard' or 'qdrant'
- * @param {object} settings - VectHare settings
- * @param {boolean} throwOnFail - Whether to throw on health check failure (default: true)
- * @returns {Promise<VectorBackend|null>} The backend instance or null if failed and throwOnFail=false
+ * Share one initialization or recheck across callers. Each caller still
+ * chooses whether an unavailable backend should throw or return null.
  */
 export async function initializeBackend(backendName, settings, throwOnFail = true) {
-    // Normalize backend name (vectra -> standard, etc.)
-    const normalizedName = normalizeBackendName(backendName);
-
-    // VEC-33: If already have a healthy instance, check if health cache is stale
-    if (backendInstances[normalizedName] && backendHealthStatus[normalizedName]) {
-        // If health cache is stale, re-verify health before returning
-        if (isHealthCacheStale(normalizedName)) {
-            logger.debug(`VectHare: Health cache stale for ${normalizedName}, re-verifying...`);
-            try {
-                const healthy = await backendInstances[normalizedName].healthCheck();
-                recordHealthCheck(normalizedName, healthy); // VEC-18: Record health check
-                if (healthy) {
-                    backendHealthTimestamps[normalizedName] = Date.now();
-                    backendAccessTimestamps[normalizedName] = Date.now();
-                    return backendInstances[normalizedName];
-                } else {
-                    // Health check failed, invalidate cache
-                    console.warn(`VectHare: Backend ${normalizedName} health re-check failed, invalidating cache`);
-                    delete backendInstances[normalizedName];
-                    backendHealthStatus[normalizedName] = false;
-                    delete backendHealthTimestamps[normalizedName];
-                }
-            } catch (error) {
-                console.warn(`VectHare: Backend ${normalizedName} health re-check error:`, error.message);
-                recordHealthCheck(normalizedName, false); // VEC-18: Record failed health check
-                recordError(normalizedName, error); // VEC-18: Record error
-                delete backendInstances[normalizedName];
-                backendHealthStatus[normalizedName] = false;
-                delete backendHealthTimestamps[normalizedName];
-            }
-        } else {
-            backendAccessTimestamps[normalizedName] = Date.now(); // Update access time
-            return backendInstances[normalizedName];
-        }
-    }
-
-    // VEC-25: Evict LRU backend if cache is full
-    evictLRUBackendIfNeeded();
-
-    // Get backend class
-    const BackendClass = BACKENDS[normalizedName];
-    if (!BackendClass) {
-        if (throwOnFail) {
-            throw new Error(`Unknown backend: ${backendName} (normalized: ${normalizedName}). Available: ${Object.keys(BACKENDS).join(', ')}`);
-        }
-        console.warn(`VectHare: Unknown backend: ${backendName}`);
-        return null;
-    }
-
-    logger.debug(`VectHare: Initializing ${normalizedName} backend${backendName !== normalizedName ? ` (from alias: ${backendName})` : ''}...`);
-
+    const name = normalizeBackendName(backendName);
     try {
-        // Create and initialize new backend
-        const backend = new BackendClass();
-        await backend.initialize(settings);
-
-        // Health check
-        const healthy = await backend.healthCheck();
-        recordHealthCheck(normalizedName, healthy); // VEC-18: Record health check result
-        if (!healthy) {
-            backendHealthStatus[normalizedName] = false;
-            if (throwOnFail) {
-                throw new Error(`Backend ${normalizedName} failed health check`);
-            }
-            console.warn(`VectHare: Backend ${normalizedName} failed health check, marking as unavailable`);
-            return null;
+        if (!Object.hasOwn(BACKENDS, name)) {
+            throw new Error(`Unknown backend: ${backendName}. Available: ${Object.keys(BACKENDS).join(', ')}`);
+        }
+        const key = connectionKey(name, settings);
+        let entry = connections.get(name);
+        if (!entry || entry.key !== key) {
+            entry = { key, instance: null, pending: null, checkedAt: null, error: null };
+            connections.set(name, entry);
         }
 
-        // Cache the healthy instance
-        backendInstances[normalizedName] = backend;
-        backendHealthStatus[normalizedName] = true;
-        backendAccessTimestamps[normalizedName] = Date.now(); // VEC-25: Track access time
-        backendHealthTimestamps[normalizedName] = Date.now(); // VEC-33: Track health verification time
+        if (entry.pending) return await entry.pending;
+        const age = Date.now() - entry.checkedAt;
+        if (entry.checkedAt !== null && age >= 0) {
+            if (entry.instance && age < HEALTH_CACHE_TTL_MS) return entry.instance;
+            if (!entry.instance && age < FAILURE_RETRY_MS) throw entry.error;
+        }
 
-        logger.debug(`VectHare: Successfully initialized ${normalizedName} backend`);
-        return backend;
+        entry.pending = checkConnection(name, entry, settings).finally(() => {
+            entry.pending = null;
+        });
+        return await entry.pending;
     } catch (error) {
-        backendHealthStatus[normalizedName] = false;
-        recordHealthCheck(normalizedName, false); // VEC-18: Record failed health check
-        recordError(normalizedName, error); // VEC-18: Record error
-        if (throwOnFail) {
-            throw error;
-        }
-        console.warn(`VectHare: Failed to initialize ${normalizedName} backend:`, error.message);
+        if (throwOnFail) throw error;
         return null;
     }
 }
@@ -380,76 +323,32 @@ export async function getBackend(settings, preferredBackend = null) {
 
     if (settings?._storageReadOnly) {
         const normalized = normalizeBackendName(backendName);
-        if (!BACKENDS[normalized]) throw new Error(`Unknown vector backend: ${normalized}`);
-        return backendInstances[normalized] || new BACKENDS[normalized]();
+        if (!Object.hasOwn(BACKENDS, normalized)) throw new Error(`Unknown vector backend: ${normalized}`);
+        const entry = connections.get(normalized);
+        if (entry?.instance && entry.key === connectionKey(normalized, settings)) return entry.instance;
+        return new BACKENDS[normalized]();
     }
-    // Try to get/initialize the requested backend - throw on failure
-    const backend = await initializeBackend(backendName, settings, true);
-
-    return backend;
+    return initializeBackend(backendName, settings);
 }
 
-/**
- * Check if a specific backend is available/healthy
- * @param {string} backendName - Backend to check
- * @param {object} settings - VectHare settings
- * @returns {Promise<boolean>}
- */
+/** Check availability, including periodic rechecks and retries after outages. */
 export async function isBackendAvailable(backendName, settings) {
-    const normalizedName = normalizeBackendName(backendName);
-
-    // If we already know it's unhealthy, return false without retrying
-    if (backendHealthStatus[normalizedName] === false) {
-        return false;
-    }
-
-    // If we have a healthy instance, return true
-    if (backendInstances[normalizedName] && backendHealthStatus[normalizedName]) {
-        return true;
-    }
-
-    // Try to initialize (don't throw on failure)
-    const backend = await initializeBackend(backendName, settings, false);
-    return backend !== null;
+    return (await initializeBackend(backendName, settings, false)) !== null;
 }
 
-/**
- * Reset backend health status (allows retry after configuration changes)
- * @param {string} [backendName] - Specific backend to reset, or all if omitted
- */
+/** Reset one backend or all backends, including pending checks and cooldowns. */
 export function resetBackendHealth(backendName = null) {
-    if (backendName) {
-        const normalizedName = normalizeBackendName(backendName);
-        delete backendHealthStatus[normalizedName];
-        delete backendInstances[normalizedName];
-        delete backendHealthTimestamps[normalizedName]; // VEC-33
-        logger.debug(`VectHare: Reset backend health status for ${normalizedName}${backendName !== normalizedName ? ` (alias: ${backendName})` : ''}`);
-    } else {
-        // Reset all
-        for (const name of Object.keys(backendHealthStatus)) {
-            delete backendHealthStatus[name];
-            delete backendInstances[name];
-            delete backendHealthTimestamps[name]; // VEC-33
-        }
-        logger.debug('VectHare: Reset backend health status for all backends');
-    }
+    if (backendName) connections.delete(normalizeBackendName(backendName));
+    else connections.clear();
 }
 
-/**
- * VEC-33: Invalidate backend health on operation error
- * Called when a backend operation fails to ensure stale health status is cleared
- * @param {string} backendName - Backend that experienced an error
- * @param {Error|string} [error] - Optional error for logging
- */
+/** An operation failed. Discard stale health and let the next call reconnect. */
 export function invalidateBackendHealth(backendName, error = null) {
-    const normalizedName = normalizeBackendName(backendName);
-
-    // Only invalidate if we have a cached healthy status
-    if (backendHealthStatus[normalizedName]) {
-        backendHealthStatus[normalizedName] = false;
-        delete backendHealthTimestamps[normalizedName];
-        // Keep the instance but mark as unhealthy - next getBackend call will re-check
-        console.warn(`VectHare: Invalidated health cache for ${normalizedName} due to operation error${error ? `: ${error.message || error}` : ''}`);
-    }
+    const name = normalizeBackendName(backendName);
+    const entry = connections.get(name);
+    // Some callers also forward initialization errors here. They should not
+    // cancel a newer connection or bypass the failed connection's cooldown.
+    if (!entry || error instanceof BackendChangedError || (error && entry.error === error)) return;
+    connections.delete(name);
+    logger.debug(`VectHare: Invalidated health cache for ${name}`);
 }
-

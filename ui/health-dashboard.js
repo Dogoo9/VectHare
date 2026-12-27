@@ -1,3 +1,4 @@
+import { escapeHtml } from '../utils/html.js';
 /**
  * ============================================================================
  * VEC-18: BACKEND HEALTH DASHBOARD
@@ -52,6 +53,7 @@ function formatRelativeTime(timestamp) {
  * @returns {string} CSS class name
  */
 function getHealthClass(healthy, errors = 0) {
+    if (healthy == null) return 'vecthare-health-idle';
     if (!healthy) return 'vecthare-health-error';
     if (errors > 0) return 'vecthare-health-warning';
     return 'vecthare-health-ok';
@@ -173,7 +175,7 @@ function renderDashboard() {
                 <h4>Last Error</h4>
                 <div class="vecthare-health-error-box">
                     <span class="vecthare-error-time">${formatRelativeTime(currentMetrics.lastError.timestamp)}</span>
-                    <span class="vecthare-error-message">${currentMetrics.lastError.message}</span>
+                    <span class="vecthare-error-message">${escapeHtml(currentMetrics.lastError.message)}</span>
                 </div>
             </div>
             ` : ''}
@@ -273,13 +275,13 @@ export function getHealthIndicatorHtml() {
     const currentBackend = getCurrentBackend();
     const currentMetrics = metrics.backends.find(b => b.name === currentBackend);
 
-    const healthy = currentMetrics?.healthy ?? false;
+    const healthy = currentMetrics?.healthy;
     const errors = currentMetrics?.errors ?? 0;
     const healthClass = getHealthClass(healthy, errors);
 
     return `
         <button id="vecthare_health_indicator" class="vecthare-health-indicator ${healthClass}" title="Backend Health">
-            <span class="vecthare-health-dot"></span>
+            <span class="vecthare-health-dot"></span><span data-i18n="Health">Health</span>
         </button>
     `;
 }
@@ -336,7 +338,7 @@ export function initializeHealthDashboard() {
             const metrics = getBackendMetrics();
             const currentBackend = getCurrentBackend();
             const currentMetrics = metrics.backends.find(b => b.name === currentBackend);
-            const healthy = currentMetrics?.healthy ?? false;
+            const healthy = currentMetrics?.healthy;
             const errors = currentMetrics?.errors ?? 0;
 
             indicator.className = `vecthare-health-indicator ${getHealthClass(healthy, errors)}`;

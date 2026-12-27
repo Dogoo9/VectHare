@@ -5,7 +5,7 @@
  * Data access layer for managing vector collections and chunks
  *
  * @author Coneja Chibi
- * @version 2.2.0-alpha
+ * @version 2.3.0-alpha
  * ============================================================================
  */
 
@@ -28,8 +28,6 @@ import {
     buildChatCollectionId as getChatCollectionId,
     buildLegacyChatCollectionId as getLegacyChatCollectionId,
     parseCollectionId,
-    buildChatSearchPatterns,
-    matchesPatterns,
     parseRegistryKey,
     COLLECTION_PREFIXES,
 } from './collection-ids.js';
@@ -38,12 +36,14 @@ import { logger } from '../utils/logger.js';
 
 // Plugin detection state
 let pluginAvailable = null;
+let lastProbe = 0;
 
 /**
  * Gets or initializes the collection registry
  * @returns {string[]} Array of collection IDs
  */
 export function getCollectionRegistry() {
+    extension_settings.vecthare ??= {};
     if (!extension_settings.vecthare.vecthare_collection_registry) {
         extension_settings.vecthare.vecthare_collection_registry = [];
     }
@@ -53,7 +53,11 @@ export function getCollectionRegistry() {
 /** Resolve legacy aliases only when there is one matching physical namespace. */
 function resolveRegistryAlias(collectionId, registry) {
     const parsed = parseRegistryKey(collectionId);
-    if (parsed.backend) return collectionId;
+    if (parsed.backend) {
+        const alternate = parsed.backend === 'standard' ? 'vectra' : parsed.backend === 'vectra' ? 'standard' : null;
+        const alias = alternate && `${alternate}:${parsed.source}:${parsed.collectionId}`;
+        return alias && registry.includes(alias) ? alias : collectionId;
+    }
 
     const matches = new Set(registry.filter(key => {
         const candidate = parseRegistryKey(key);
@@ -95,6 +99,10 @@ export function unregisterCollection(collectionId) {
     const index = registry.indexOf(collectionId);
     if (index !== -1) {
         registry.splice(index, 1);
+        const targets = extension_settings.vecthare.chatSyncTargets || {};
+        for (const [chat, target] of Object.entries(targets)) {
+            if (target === collectionId) delete targets[chat];
+        }
         logger.debug(`VectHare: Unregistered collection: ${collectionId}`);
         saveSettingsDebounced(); // Persist to disk!
     } else {
@@ -202,8 +210,23 @@ export function clearCollectionRegistry() {
  */
 export function cleanupCollectionRegistry() {
     const registry = getCollectionRegistry();
-    const valid = registry.filter(id => id != null && id !== '');
-    const cleaned = [...new Set(valid.map(id => resolveRegistryAlias(id, valid)))];
+    const valid = registry.filter(id => typeof id === 'string' && id.length);
+    const aliases = new Map();
+    const full = new Set(valid);
+    const add = (alias, key) => aliases.set(alias, aliases.has(alias) && aliases.get(alias) !== key ? null : key);
+    for (const key of full) {
+        const { backend, source, collectionId } = parseRegistryKey(key);
+        if (!backend) continue;
+        const canonical = backend === 'vectra' && full.has('standard:' + key.slice(7)) ? 'standard:' + key.slice(7) : key;
+        add(collectionId, canonical);
+        add(source + ':' + collectionId, canonical);
+        if (canonical !== key) aliases.set(key, canonical);
+    }
+    const cleaned = [...new Set(valid.map(id => aliases.get(id) || id))];
+    const targets = extension_settings.vecthare.chatSyncTargets || {};
+    for (const [chat, target] of Object.entries(targets)) {
+        if (aliases.get(target)) targets[chat] = aliases.get(target);
+    }
     extension_settings.vecthare.vecthare_collection_registry = cleaned;
     const removed = registry.length - cleaned.length;
     if (removed > 0) {
@@ -310,7 +333,7 @@ function getCollectionDisplayName(collectionId, metadata) {
  * @returns {Promise<boolean>} True if plugin is available
  */
 async function checkPluginAvailable() {
-    if (pluginAvailable !== null) {
+    if (pluginAvailable !== null && Date.now() - lastProbe < (pluginAvailable ? 60000 : 2000)) {
         return pluginAvailable;
     }
 
@@ -328,6 +351,7 @@ async function checkPluginAvailable() {
         pluginAvailable = false;
     }
 
+    lastProbe = Date.now();
     return pluginAvailable;
 }
 
@@ -340,6 +364,7 @@ let pluginCollectionData = null;
  * @returns {Promise<string[]>} Array of discovered collection IDs
  */
 async function discoverViaPlugin(settings) {
+    pluginCollectionData = null;
     try {
         logger.debug('🔍 VectHare: Requesting collection discovery from plugin...');
 
@@ -404,80 +429,25 @@ async function discoverViaPlugin(settings) {
                 }
             }
 
-            // IMPORTANT: Replace registry with what plugin found (removes stale entries)
-            // This ensures the registry matches actual disk state
-            const currentRegistry = getCollectionRegistry();
-            const pluginKeySet = new Set(uniqueKeys);
-
-            logger.debug(`\n📋 VectHare: Updating registry...`);
-            logger.debug(`   Current registry has ${currentRegistry.length} entries`);
-            logger.debug(`   Plugin discovered ${uniqueKeys.length} collections`);
-
-            // Migrate old registry entries (source:id or plain id) to new format (backend:source:id)
-            // Match them to plugin-discovered collections
-            const migratedEntries = [];
-            for (const oldKey of [...currentRegistry]) {
-                const parsed = parseRegistryKey(oldKey);
-
-                // If already in new format (has backend), keep it
-                if (parsed.backend) {
-                    continue;
+            // A partial server scan (for example a disconnected Qdrant)
+            // cannot establish deletion. Keep known namespaces and reconnect
+            // choices. Merge once instead of cleaning the registry per row.
+            const previous = getCollectionRegistry();
+            const merged = new Set(previous);
+            for (let i = 0; i < uniqueKeys.length; i++) {
+                const key = uniqueKeys[i];
+                const alias = key.startsWith('vectra:') ? 'standard:' + key.slice(7) : null;
+                if (alias && merged.has(alias)) {
+                    pluginCollectionData[alias] = pluginCollectionData[key];
+                    uniqueKeys[i] = alias;
                 }
-
-                // Old format - try to find matching collection from plugin
-                const collectionId = parsed.collectionId;
-                const oldSource = parsed.source;
-
-                // Find all plugin collections matching this ID
-                const matchingPluginKeys = uniqueKeys.filter(key => {
-                    const parts = key.split(':');
-                    const pluginId = parts.slice(2).join(':');  // backend:source:id -> id
-                    const pluginSource = parts[1];
-
-                    // Match by ID and source (if source was known)
-                    return pluginId === collectionId && (!oldSource || pluginSource === oldSource);
-                });
-
-                if (matchingPluginKeys.length > 0) {
-                    logger.debug(`   🔄 Migrating: ${oldKey} -> ${matchingPluginKeys.join(', ')}`);
-                    unregisterCollection(oldKey);
-                    migratedEntries.push(oldKey);
-                    // Don't register here - will be registered in the main loop below
-                } else {
-                    logger.debug(`   ❓ No matching plugin collection for old entry: ${oldKey}`);
-                }
+                merged.add(uniqueKeys[i]);
             }
-
-            if (migratedEntries.length > 0) {
-                logger.debug(`   ✅ Migrated ${migratedEntries.length} old registry entries to new format`);
+            if (merged.size !== previous.length) {
+                extension_settings.vecthare.vecthare_collection_registry = [...merged];
+                cleanupCollectionRegistry();
+                saveSettingsDebounced();
             }
-
-            // Remove entries that no longer exist on disk
-            const updatedRegistry = getCollectionRegistry();
-            const staleEntries = updatedRegistry.filter(key => !pluginKeySet.has(key));
-            if (staleEntries.length > 0) {
-                logger.debug(`   🗑️  Removing ${staleEntries.length} stale registry entries:`);
-                for (const staleKey of staleEntries) {
-                    logger.debug(`      - ${staleKey}`);
-                    unregisterCollection(staleKey);
-                }
-            }
-
-            // Register all discovered collections with backend:source:id format
-            let newRegistrations = 0;
-            for (const key of uniqueKeys) {
-                if (!getCollectionRegistry().includes(key)) {
-                    newRegistrations++;
-                    logger.debug(`   ➕ Registering: ${key}`);
-                } else {
-                    logger.debug(`   ⏭️  Already registered: ${key}`);
-                }
-                registerCollection(key);
-            }            if (newRegistrations > 0) {
-                logger.debug(`   ✅ Registered ${newRegistrations} new collections`);
-            }
-
-            logger.debug(`   Final registry size: ${getCollectionRegistry().length}\n`);
 
             return uniqueKeys;
         }
@@ -619,6 +589,27 @@ export async function discoverExistingCollections(settings) {
     }
 }
 
+/** Reconnect the selected physical collection, leaving its peers untouched. */
+export function chatSyncTarget(id) {
+    const target = extension_settings.vecthare?.chatSyncTargets?.[id];
+    return target && getCollectionRegistry().includes(target) ? target : id;
+}
+
+export function rememberChatSyncTarget(id, match) {
+    if (!id || !match?.registryKey || !getCollectionRegistry().includes(match.registryKey)) {
+        const t = getContext()?.t ?? String.raw;
+        throw new Error(t`Chat collection is no longer available.`);
+    }
+    const { registryKey, collectionId, backend, source, model } = match;
+    const existing = getCollectionMeta(registryKey);
+    const locator = !existing.storageLocator && model != null && source && backend
+        ? { storageLocator: { backend, source, model, collectionId } } : {};
+    setCollectionMeta(registryKey, { ...locator, enabled: true, autoSync: true });
+    const targets = extension_settings.vecthare.chatSyncTargets ??= {};
+    targets[id] = registryKey;
+    saveSettingsDebounced();
+}
+
 /**
  * SINGLE SOURCE OF TRUTH: Check if a specific chat has vectors
  * This runs discovery if needed and checks all possible locations
@@ -628,77 +619,38 @@ export async function discoverExistingCollections(settings) {
  * @returns {Promise<{hasVectors: boolean, collectionId: string|null, chunkCount: number}>}
  */
 export async function doesChatHaveVectors(settings, overrideChatId, overrideUUID) {
-    // Always run discovery first to ensure registry is current
-    await discoverExistingCollections(settings);
-
-    const registry = getCollectionRegistry();
-
-    // Get current chat identifiers
+    // Capture identity before discovery. A character name can match a different RP branch.
     const uuid = overrideUUID || getChatUUID();
-    const chatId = overrideChatId || (getContext().chatId);
-
-    // Use unified pattern builder from collection-ids.js
-    const searchPatterns = buildChatSearchPatterns(chatId, uuid);
-
-    logger.debug(`VectHare: Searching for chat vectors. UUID: ${uuid}, Patterns:`, searchPatterns);
-
-    // Collect ALL matching collections, then pick the best one
-    // This handles ghost collections (empty) vs real collections (has chunks)
-    const matchingCollections = [];
-
-    for (const registryKey of registry) {
-        // Use unified registry key parser from collection-ids.js
-        const parsed = parseRegistryKey(registryKey);
-        const collectionId = parsed.collectionId;
-
-        // Use unified pattern matching from collection-ids.js
-        const matches = matchesPatterns(registryKey, searchPatterns) ||
-                       matchesPatterns(collectionId, searchPatterns);
-
-        if (matches) {
-            // Get chunk count, source, and backend from plugin cache if available
-            let chunkCount = 0;
-            let source = parsed.source || 'unknown';
-            let backend = parsed.backend || 'standard';
-
-            if (pluginCollectionData && pluginCollectionData[registryKey]) {
-                const cacheData = pluginCollectionData[registryKey];
-                chunkCount = cacheData.chunkCount || 0;
-                source = cacheData.source || source;
-                backend = cacheData.backend || backend;
-            }
-
-            matchingCollections.push({
-                collectionId,
-                registryKey,
-                chunkCount,
-                source,
-                backend
-            });
-            logger.debug(`VectHare: Found matching collection ${collectionId} (${chunkCount} chunks, backend: ${backend})`);
-        }
-    }
-
-    // If we found matches, return ALL of them sorted by chunk count (best first)
-    if (matchingCollections.length > 0) {
-        // Sort by chunk count descending
-        matchingCollections.sort((a, b) => b.chunkCount - a.chunkCount);
-
-        const best = matchingCollections[0];
-        logger.debug(`VectHare: Found ${matchingCollections.length} matching collection(s), best is ${best.collectionId} with ${best.chunkCount} chunks`);
-
-        return {
-            hasVectors: true,
-            collectionId: best.collectionId,
-            registryKey: best.registryKey,
-            chunkCount: best.chunkCount,
-            allMatches: matchingCollections  // Return ALL matches for user selection
-        };
-    }
-
-    // Not found in registry - try direct query as last resort
+    const chatId = overrideChatId || getContext().chatId;
     const newFormatId = getChatCollectionId(uuid);
     const legacyFormatId = getLegacyChatCollectionId(chatId);
+    await discoverExistingCollections(settings);
+    const matchingCollections = [];
+    for (const registryKey of getCollectionRegistry()) {
+        const { collectionId, source, backend } = parseRegistryKey(registryKey);
+        const sameUUID = uuid && collectionId.startsWith(COLLECTION_PREFIXES.VECTHARE_CHAT) && collectionId.endsWith('_' + uuid);
+        if (!sameUUID && collectionId !== newFormatId && collectionId !== legacyFormatId) continue;
+        const cache = pluginAvailable && pluginCollectionData?.[registryKey];
+        let chunkCount = cache?.chunkCount;
+        if (!Number.isSafeInteger(chunkCount)) {
+            try {
+                chunkCount = (await getSavedHashes(registryKey, settings)).length;
+            } catch {
+                chunkCount = null;
+            }
+        }
+        matchingCollections.push({
+            collectionId, registryKey, chunkCount, model: cache?.model,
+            source: source || cache?.source || settings.source,
+            backend: backend || cache?.backend || settings.vector_backend || 'standard',
+        });
+    }
+    if (matchingCollections.length) {
+        const selected = chatSyncTarget(newFormatId);
+        matchingCollections.sort((a, b) => Number(b.registryKey === selected) - Number(a.registryKey === selected)
+            || (b.chunkCount ?? -1) - (a.chunkCount ?? -1));
+        return { hasVectors: true, ...matchingCollections[0], allMatches: matchingCollections };
+    }
 
     for (const id of [newFormatId, legacyFormatId].filter(Boolean)) {
         try {
@@ -707,12 +659,11 @@ export async function doesChatHaveVectors(settings, overrideChatId, overrideUUID
                 // Found vectors! Register it now
                 registerCollection(id);
                 logger.debug(`VectHare: Found ${hashes.length} vectors via direct query, registered ${id}`);
-                return {
-                    hasVectors: true,
-                    collectionId: id,
-                    registryKey: id,
-                    chunkCount: hashes.length
+                const match = {
+                    collectionId: id, registryKey: id, chunkCount: hashes.length,
+                    source: settings.source, backend: settings.vector_backend || 'standard',
                 };
+                return { hasVectors: true, ...match, allMatches: [match] };
             }
         } catch (e) {
             // Query failed, continue to next format
@@ -720,7 +671,7 @@ export async function doesChatHaveVectors(settings, overrideChatId, overrideUUID
     }
 
     logger.debug('VectHare: No vectors found for current chat');
-    return { hasVectors: false, collectionId: null, registryKey: null, chunkCount: 0 };
+    return { hasVectors: false, collectionId: null, registryKey: null, chunkCount: 0, allMatches: [] };
 }
 
 /**

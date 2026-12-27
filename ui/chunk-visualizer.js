@@ -11,6 +11,7 @@
  * ============================================================================
  */
 
+import { bindModal } from './navigation.js';
 import {
     setChunkTemporallyBlind,
     getChunkMetadata,
@@ -61,7 +62,7 @@ let filterBy = 'all'; // 'all', 'enabled', 'disabled', 'conditions', 'blind'
 let searchQuery = '';
 let bulkSelectMode = false;
 let selectedChunkIds = new Set();
-let hasUnsavedChanges = false;
+const chunksByHash = new Map();
 let pendingChanges = new Map(); // hash -> {keywords, enabled, conditions, etc.}
 let plaintextKeywordMode = false; // Toggle for plaintext keyword editing
 let activeTab = 'chunks'; // 'chunks' or 'scenes'
@@ -147,30 +148,32 @@ function getChunkData(chunk) {
 function updateChunkData(hash, updates) {
     const existing = pendingChanges.get(hash) || {};
     pendingChanges.set(hash, { ...existing, ...updates });
-    hasUnsavedChanges = true;
-        // refresh the chunk data
-        allChunks.forEach(chunk => {
-            if (chunk.hash === hash) {
-                // merge pending changes into the chunk for fresh data if chunks end up with same hash somehow.
-                const pending = pendingChanges.get(hash) || {};
-                chunk.data = { ...chunk.data, ...pending };
-            }
-        });
+    for (const chunk of chunksByHash.get(hash) || []) Object.assign(chunk.data, updates);
 }
 
 async function saveAllChanges() {
+    const modal = document.getElementById('vecthare_visualizer_modal');
+    if (modal.inert) return;
     const count = pendingChanges.size;
     if (count === 0) {
         toastr.info('No changes to save', 'VectHare');
         return;
     }
 
+    const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+    if ([...pendingChanges.values()].some(change => change.text !== undefined && !change.text.trim())) {
+        toastr.warning(t`Chunk text cannot be empty.`, 'VectHare');
+        return;
+    }
+    modal.inert = true;
+    modal.setAttribute('aria-busy', 'true');
     try {
         for (const [hash, updates] of pendingChanges) {
-            // Check what kind of update is needed
-            if (updates.text) {
-                // Text changed - requires re-embedding
+            // Preserve identity and metadata. A failed re-embedding must leave the original intact.
+            if (updates.text !== undefined) {
                 await updateChunkText(currentCollectionId, hash, updates.text, currentSettings);
+                for (const chunk of chunksByHash.get(hash) || []) chunk.text = updates.text;
+                delete updates.text;
             }
 
             // Handle new summaries - vectorize them
@@ -198,22 +201,12 @@ async function saveAllChanges() {
                 await deleteVectorItems(currentCollectionId, hashesToDelete, currentSettings);
             }
 
-            // Save to local settings FIRST (without temp tracking fields)
-            const toSave = { ...updates };
-            delete toSave._newSummaries;
-            delete toSave._deletedSummaries;
-            delete toSave.text; // Don't save text to metadata here
-            const existing = getChunkMetadata(hash, currentMetadataKey) || {};
-            saveChunkMetadata(hash, { ...existing, ...toSave }, currentMetadataKey);
-
-            // Only call updateChunkMetadata if there are non-metadata changes
-            // (metadata-only updates should skip the API call)
             const metadataUpdates = { ...updates };
-            delete metadataUpdates.text;
             delete metadataUpdates._newSummaries;
             delete metadataUpdates._deletedSummaries;
-
-            if (Object.keys(metadataUpdates).length > 0 ) {
+            if (Object.keys(metadataUpdates).length) {
+                const existing = getChunkMetadata(hash, currentMetadataKey) || {};
+                saveChunkMetadata(hash, { ...existing, ...metadataUpdates }, currentMetadataKey);
                 // Send metadata updates (keywords, conditions, etc.) to backend
                 try {
                     await updateChunkMetadata(currentCollectionId, hash, metadataUpdates, currentSettings);
@@ -222,20 +215,27 @@ async function saveAllChanges() {
                     // Don't fail - local metadata was already saved
                 }
             }
+            pendingChanges.delete(hash);
         }
 
-        pendingChanges.clear();
-        hasUnsavedChanges = false;
+        applyFilters();
+        renderChunkList();
+        if (selectedChunkId && $('#vecthare_detail_panel').parent().hasClass('vecthare-reading')) renderDetailPanel();
         toastr.success(`Saved changes to ${count} chunk(s)`, 'VectHare');
     } catch (error) {
         console.error('VectHare: Failed to save changes', error);
-        toastr.error(`Failed to save changes: ${error.message}`, 'VectHare');
+        toastr.error(`Failed to save changes: ${escapeHtml(error.message)}`, 'VectHare');
+    } finally {
+        modal.inert = false;
+        modal.removeAttribute('aria-busy');
     }
 }
 
 // ============================================================================
 // MAIN API
 // ============================================================================
+
+let releaseFocus;
 
 export function openVisualizer(results, collectionId, settings) {
     currentResults = results;
@@ -250,7 +250,6 @@ export function openVisualizer(results, collectionId, settings) {
     bulkSelectMode = false;
     selectedChunkIds.clear();
     pendingChanges.clear();
-    hasUnsavedChanges = false;
     activeTab = 'chunks'; // Reset to chunks tab on open
 
     // Process chunks - add unique identifier for each chunk
@@ -261,6 +260,11 @@ export function openVisualizer(results, collectionId, settings) {
     }));
     // PERF: Build lookup map for O(1) chunk access
     allChunksMap = new Map(allChunks.map(c => [c.uniqueId, c]));
+    chunksByHash.clear();
+    for (const chunk of allChunks) {
+        if (!chunksByHash.has(chunk.hash)) chunksByHash.set(chunk.hash, []);
+        chunksByHash.get(chunk.hash).push(chunk);
+    }
 
     applyFilters();
     createModal();
@@ -268,17 +272,27 @@ export function openVisualizer(results, collectionId, settings) {
     renderDetailPanel();
     bindEvents();
 
-    $('#vecthare_visualizer_modal').fadeIn(200);
+    $('#vecthare_visualizer_modal').show();
+    releaseFocus = bindModal(document.getElementById('vecthare_visualizer_modal'), closeVisualizer);
 }
 
 export function closeVisualizer() {
-    if (hasUnsavedChanges) {
-        if (!confirm('You have unsaved text changes. Are you sure you want to close?')) {
+    if (document.getElementById('vecthare_visualizer_modal')?.inert) return;
+    if (pendingChanges.size) {
+        const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+        if (!confirm(t`Discard unsaved chunk changes?`)) {
             return;
         }
     }
-    hasUnsavedChanges = false;
-    $('#vecthare_visualizer_modal').fadeOut(200);
+    $('#vecthare_visualizer_modal').remove();
+    chunksByHash.clear();
+    allChunksMap.clear();
+    filteredChunksMap.clear();
+    pendingChanges.clear();
+    allChunks = [];
+    filteredChunks = [];
+    releaseFocus?.();
+    releaseFocus = null;
     currentResults = null;
     currentCollectionId = null;
     currentMetadataKey = null;
@@ -365,7 +379,7 @@ function createModal() {
     const icon = getCollectionIcon();
 
     const html = `
-        <div id="vecthare_visualizer_modal" class="vecthare-visualizer-modal">
+        <div id="vecthare_visualizer_modal" class="vecthare-visualizer-modal" role="dialog" aria-modal="true" aria-label="Chunks" data-i18n="[aria-label]Chunks">
             <div class="vecthare-visualizer-container">
                 <!-- Header -->
                 <div class="vecthare-visualizer-header">
@@ -377,7 +391,7 @@ function createModal() {
                         <button class="vecthare-visualizer-save" id="vecthare_visualizer_save" title="Save changes">
                             <i class="fa-solid fa-floppy-disk"></i> Save
                         </button>
-                        <button class="vecthare-visualizer-close" id="vecthare_visualizer_close">✕</button>
+                        <button class="vecthare-visualizer-close" id="vecthare_visualizer_close" data-vecthare-close aria-label="Close" data-i18n="[aria-label]Close">✕</button>
                     </div>
                 </div>
 
@@ -1251,17 +1265,18 @@ function bindGroupDetailEvents() {
 // CHUNK LIST RENDERING
 // ============================================================================
 
-function renderChunkList() {
+function renderChunkList(start = 0) {
     const container = $('#vecthare_chunk_list');
-    const displayChunks = filteredChunks.slice(0, displayLimit);
+    const displayChunks = filteredChunks.slice(start, displayLimit);
 
-    let html = displayChunks.map((chunk, idx) => renderChunkItem(chunk, idx)).join('');
+    let html = displayChunks.map((chunk, idx) => renderChunkItem(chunk, start + idx)).join('');
 
     if (filteredChunks.length > displayLimit) {
-        html += `<div class="vecthare-load-more" id="vecthare_load_more">[Load ${Math.min(50, filteredChunks.length - displayLimit)} more...]</div>`;
+        html += `<button type="button" class="vecthare-load-more" id="vecthare_load_more" data-i18n="Load more">Load more</button>`;
     }
 
-    container.html(html);
+    if (start) $('#vecthare_load_more').replaceWith(html);
+    else container.html(html);
     updateStatusBar();
     updateBulkControls();
 }
@@ -1309,7 +1324,7 @@ function renderChunkItem(chunk, listIndex) {
 
     // Build info badges
     const infoBadges = [];
-    infoBadges.push(`<span class="vecthare-chunk-item-badge msg">Msg ${msgId}</span>`);
+    infoBadges.push(`<span class="vecthare-chunk-item-badge msg">Msg ${escapeHtml(msgId)}</span>`);
     if (totalChunks > 1) {
         infoBadges.push(`<span class="vecthare-chunk-item-badge chunk-part">${chunkIdx + 1}/${totalChunks}</span>`);
     }
@@ -1323,8 +1338,8 @@ function renderChunkItem(chunk, listIndex) {
 
     return `
         <div class="vecthare-chunk-item ${isSelected ? 'selected' : ''} ${!data.enabled ? 'disabled' : ''}"
-             data-uid="${chunk.uniqueId}" data-list-index="${listIndex}">
-            ${bulkSelectMode ? `<input type="checkbox" class="vecthare-chunk-select" data-uid="${chunk.uniqueId}"
+             data-uid="${escapeHtml(chunk.uniqueId)}" data-list-index="${listIndex}" ${bulkSelectMode ? '' : 'role="button" tabindex="0"'}>
+            ${bulkSelectMode ? `<input type="checkbox" class="vecthare-chunk-select" data-uid="${escapeHtml(chunk.uniqueId)}"
                 aria-label="Select chunk ${displayNumber}" ${selectedChunkIds.has(chunk.uniqueId) ? 'checked' : ''}>` : ''}
             <div class="vecthare-chunk-item-content">
                 <div class="vecthare-chunk-item-header">
@@ -1366,6 +1381,7 @@ function updateStatusBar() {
 
 function renderDetailPanel() {
     const panel = $('#vecthare_detail_panel');
+    panel.parent().toggleClass('vecthare-reading', Boolean(selectedChunkId));
 
     if (!selectedChunkId) {
         panel.html('<div class="vecthare-detail-empty">Select a chunk to view details</div>');
@@ -1389,7 +1405,10 @@ function renderDetailPanel() {
     const displayNumber = listPosition !== undefined ? listPosition + 1 : '?';
 
     panel.html(`
-        <!-- Header -->
+        <button type="button" class="vecthare-return">
+            <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+            <span data-i18n="Back to chunks">Back to chunks</span>
+        </button>
         <div class="vecthare-detail-header">
             <!-- Chunk Name - Primary/Biggest -->
             <div class="vecthare-detail-name-section">
@@ -1411,11 +1430,11 @@ function renderDetailPanel() {
             <span class="vecthare-info-divider">•</span>
             <span class="vecthare-info-item">
                 <span class="vecthare-info-label">from Message</span>
-                <span class="vecthare-info-value">#${chunk.index}</span>
+                <span class="vecthare-info-value">#${escapeHtml(chunk.index)}</span>
             </span>
             <span class="vecthare-info-divider">•</span>
             <span class="vecthare-info-item vecthare-info-hash" title="Click to copy hash" id="vecthare_copy_hash">
-                <span class="vecthare-info-value">${chunk.hash}</span>
+                <span class="vecthare-info-value">${escapeHtml(chunk.hash)}</span>
             </span>
         </div>
 
@@ -1423,12 +1442,9 @@ function renderDetailPanel() {
         <div class="vecthare-detail-content">
             <!-- Text Block - Inline Editable -->
             <div class="vecthare-detail-text-block">
-                <div class="vecthare-detail-text" id="vecthare_chunk_text" contenteditable="true">${escapeHtml(data.text)}</div>
+                <div class="vecthare-detail-text" id="vecthare_chunk_text" contenteditable="plaintext-only">${escapeHtml(data.text)}</div>
                 <div class="vecthare-detail-text-meta">
                     <span>${wordCount} words • ~${tokenEstimate} tokens</span>
-                    <button class="vecthare-detail-save-btn vecthare-hidden" id="vecthare_save_text">
-                        <i class="fa-solid fa-save"></i> Save & Re-embed
-                    </button>
                 </div>
             </div>
 
@@ -1464,12 +1480,12 @@ function renderDetailPanel() {
                               placeholder="e.g., A secret {{char}} keeps hidden from {{user}}"
                               rows="2">${escapeHtml(data.context || '')}</textarea>
                     <div class="vecthare-context-xmltag-row">
-                        <label>XML tag:</label>
+                        <label for="vecthare_chunk_xmltag">XML tag:</label>
                         <input type="text" class="vecthare-chunk-xmltag-input" id="vecthare_chunk_xmltag"
                                placeholder="e.g., secret" value="${escapeHtml(data.xmlTag || '')}">
                     </div>
                     <div class="vecthare-context-injection-row">
-                        <label>Injection position:</label>
+                        <label for="vecthare_chunk_position">Injection position:</label>
                         <select id="vecthare_chunk_position" class="vecthare-chunk-position-select">
                             <option value="" ${data.position == null ? 'selected' : ''}>Use default</option>
                             <option value="2" ${data.position === 2 ? 'selected' : ''}>Before Main Prompt</option>
@@ -1478,9 +1494,9 @@ function renderDetailPanel() {
                         </select>
                     </div>
                     <div class="vecthare-context-depth-row" id="vecthare_chunk_depth_row" style="display: ${data.position === 1 ? 'flex' : 'none'};">
-                        <label>Depth: <span id="vecthare_chunk_depth_value">${data.depth ?? 2}</span></label>
+                        <label for="vecthare_chunk_depth">Depth: <span id="vecthare_chunk_depth_value">${escapeHtml(data.depth ?? 2)}</span></label>
                         <input type="range" id="vecthare_chunk_depth" class="vecthare-chunk-depth-slider"
-                               min="0" max="50" step="1" value="${data.depth ?? 2}">
+                               min="0" max="50" step="1" value="${escapeHtml(data.depth ?? 2)}">
                     </div>
                     <div class="vecthare-context-hint">Supports {{user}} and {{char}}. XML tag wraps just this chunk.</div>
                 </div>
@@ -1674,6 +1690,7 @@ function bindEvents() {
 
     // Search
     $('#vecthare_chunk_search').on('input', debounce(function() {
+        if (!this.isConnected) return;
         searchQuery = $(this).val();
         applyFilters();
         renderChunkList();
@@ -1693,6 +1710,16 @@ function bindEvents() {
         renderChunkList();
     });
 
+    $('#vecthare_visualizer_modal').on('click', '.vecthare-return', () => {
+        $('#vecthare_detail_panel').parent().removeClass('vecthare-reading');
+        document.querySelector('#vecthare_chunk_list .selected')?.focus({ preventScroll: true });
+    }).on('keydown', '.vecthare-chunk-item[role="button"]', function(event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            this.click();
+        }
+    });
+
     // Chunk selection - bind to container, not document (because modal stops propagation)
     $('#vecthare_visualizer_modal').on('click', '.vecthare-chunk-item', function(e) {
         if (e.target.closest('.vecthare-chunk-select')) return;
@@ -1710,22 +1737,24 @@ function bindEvents() {
             updateBulkControls();
             return;
         }
-        // Warn if switching chunks with unsaved changes
-        if (hasUnsavedChanges && uid !== selectedChunkId) {
-            if (!confirm('You have unsaved text changes. Switch chunks anyway?')) {
-                return;
-            }
-            hasUnsavedChanges = false;
+        if (uid !== selectedChunkId) {
+            selectedChunkId = uid;
+            $('#vecthare_chunk_list .selected').removeClass('selected');
+            $(this).addClass('selected');
+            renderDetailPanel();
+            $('#vecthare_detail_panel').scrollTop(0);
+        } else {
+            $('#vecthare_detail_panel').parent().addClass('vecthare-reading');
         }
-        selectedChunkId = uid;
-        renderChunkList();
-        renderDetailPanel();
+        const back = document.querySelector('#vecthare_detail_panel .vecthare-return');
+        if (back?.getClientRects().length) back.focus({ preventScroll: true });
     });
 
     // Load more
     $('#vecthare_visualizer_modal').on('click', '#vecthare_load_more', function() {
+        const start = displayLimit;
         displayLimit += 50;
-        renderChunkList();
+        renderChunkList(start);
     });
 
     // Bulk mode
@@ -1760,67 +1789,22 @@ function bindDetailEvents() {
     const chunk = allChunksMap.get(selectedChunkId);
     if (!chunk) return;
 
-    const originalText = chunk.data.text;
-
     // Chunk name input
-    $('#vecthare_chunk_name').on('input', debounce(function() {
+    $('#vecthare_chunk_name').on('input', function() {
         const name = $(this).val().trim();
         chunk.data.name = name || null;
         updateChunkData(chunk.hash, { name: chunk.data.name });
-        renderChunkList();
-    }, 300));
-
-    // Inline text editing - track changes
-    $('#vecthare_chunk_text').on('input', function() {
-        const newText = $(this).text().trim();
-        if (newText !== originalText) {
-            hasUnsavedChanges = true;
-            $('#vecthare_save_text').removeClass('vecthare-hidden');
-        } else {
-            hasUnsavedChanges = false;
-            $('#vecthare_save_text').addClass('vecthare-hidden');
-        }
+        $('#vecthare_chunk_list .selected .vecthare-chunk-item-name').text(name || chunk.data.text.slice(0, 60));
     });
 
-    // Save text changes
-    $('#vecthare_save_text').on('click', async function() {
-        const newText = $('#vecthare_chunk_text').text().trim();
-        if (!newText) return;
-
-        $(this).prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> Saving...');
-
-        try {
-            // Delete old
-            await deleteVectorItems(currentCollectionId, [chunk.hash], currentSettings);
-
-            // Insert new with new hash (keep as number for Qdrant compatibility)
-            const newHash = getStringHash(newText);
-            await insertVectorItems(currentCollectionId, [{
-                hash: newHash,
-                text: newText,
-                index: chunk.index
-            }], currentSettings);
-
-            // Update metadata (use string keys for metadata storage)
-            const oldMeta = getChunkMetadata(String(chunk.hash), currentMetadataKey);
-            if (oldMeta) {
-                deleteChunkMetadata(String(chunk.hash), currentMetadataKey);
-                saveChunkMetadata(String(newHash), { ...oldMeta }, currentMetadataKey);
-            }
-
-            // Update local state
-            chunk.hash = newHash;
-            chunk.text = newText;
-            chunk.data.text = newText;
-            hasUnsavedChanges = false;
-
-            renderChunkList();
-            renderDetailPanel();
-            toastr.success('Chunk updated successfully', 'VectHare');
-        } catch (error) {
-            console.error('Failed to update chunk:', error);
-            toastr.error('Failed to update chunk', 'VectHare');
-            $(this).prop('disabled', false).html('<i class="fa-solid fa-save"></i> Save & Re-embed');
+    // Keep drafts across row changes, re-renders and failed save attempts.
+    $('#vecthare_chunk_text').on('input', function() {
+        const text = this.innerText ?? this.textContent;
+        updateChunkData(chunk.hash, { text });
+        if (text === chunk.text) {
+            const updates = pendingChanges.get(chunk.hash);
+            delete updates.text;
+            if (!Object.keys(updates).length) pendingChanges.delete(chunk.hash);
         }
     });
 
@@ -1842,19 +1826,19 @@ function bindDetailEvents() {
     });
 
     // Prompt context input
-    $('#vecthare_chunk_context').on('input', debounce(function() {
+    $('#vecthare_chunk_context').on('input', function() {
         const context = $(this).val();
         chunk.data.context = context || '';
         updateChunkData(chunk.hash, { context: chunk.data.context });
-    }, 300));
+    });
 
     // XML tag input (sanitize to alphanumeric + underscore/hyphen)
-    $('#vecthare_chunk_xmltag').on('input', debounce(function() {
+    $('#vecthare_chunk_xmltag').on('input', function() {
         const sanitized = $(this).val().replace(/[^a-zA-Z0-9_-]/g, '');
         $(this).val(sanitized);
         chunk.data.xmlTag = sanitized || '';
         updateChunkData(chunk.hash, { xmlTag: chunk.data.xmlTag });
-    }, 300));
+    });
 
     // Injection position select
     $('#vecthare_chunk_position').on('change', function() {
@@ -2196,6 +2180,9 @@ async function deleteChunk(chunk) {
         await deleteVectorItems(currentCollectionId, [chunk.hash], currentSettings);
         deleteChunkMetadata(chunk.hash, currentMetadataKey);
         selectedChunkIds.delete(chunk.uniqueId);
+        pendingChanges.delete(chunk.hash);
+        allChunksMap.delete(chunk.uniqueId);
+        chunksByHash.delete(chunk.hash);
 
         // Remove from local state by uniqueId
         const idx = allChunks.findIndex(c => c.uniqueId === chunk.uniqueId);

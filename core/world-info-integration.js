@@ -11,6 +11,7 @@
  */
 
 import { extension_settings, getContext } from '../../../../extensions.js';
+import { retrievalRun } from './retrieval-run.js';
 import { queryMultipleCollections } from './core-vector-api.js';
 import {
     getCollectionMeta,
@@ -120,7 +121,7 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
             currentCharacter: context.name2 || null,
             activeLorebookEntries: activeEntries,
             currentChatId: getCurrentChatId(),
-            currentCharacterId: context.characterId || null
+            currentCharacterId: context.characterId ?? null
         }
     );
 
@@ -134,22 +135,30 @@ export async function getSemanticWorldInfoEntries(recentMessages, activeEntries,
         const parsed = parseRegistryKey(collection.id || collection.registryKey || '');
         return { collection, rawCollectionId: parsed.collectionId || collection.id };
     });
-    const rawIds = [...new Set(targets.map(t => t.rawCollectionId))];
+    // Do not strip namespaces before resolution. Two providers can hold
+    // different books under the same physical collection name.
+    const ids = [...new Set(targets.map(t => t.collection.id))];
     let resultMap = {};
-    if (rawIds.length > 0) {
+    if (ids.length > 0) {
         try {
             // Threshold is applied below, after keyword boosting has run.
-            resultMap = await queryMultipleCollections(rawIds, query, candidateK, 0, settings);
+            resultMap = await queryMultipleCollections(ids, query, candidateK, 0, { ...settings, native_score_threshold: threshold });
         } catch (error) {
             console.warn('VectHare: Failed to query lorebook collections:', error);
         }
     }
     // A vector hit identifies a candidate only. The live lorebook is
     // authoritative for runtime eligibility, content, and trigger keys.
-    const liveLorebooks = await Promise.all(targets.map(t => loadLiveLorebook(t.collection.name)));
+    if (settings.embedding_signal?.aborted) return [];
+    const books = new Map();
+    const liveLorebooks = await Promise.all(targets.map(({ collection }) => {
+        if (!books.has(collection.name)) books.set(collection.name, loadLiveLorebook(collection.name));
+        return books.get(collection.name);
+    }));
+    if (settings.embedding_signal?.aborted) return [];
 
     targets.forEach(({ collection, rawCollectionId }, targetIndex) => {
-        const results = resultMap[rawCollectionId];
+        const results = resultMap[collection.id];
         if (results?.error) {
             console.warn(`VectHare: Failed to query lorebook collection ${collection.id}:`, results.error);
             return;
@@ -271,7 +280,7 @@ async function getEnabledLorebookCollections(settings, searchContext) {
 
         // Get collection metadata
         const meta = getCollectionMeta(collectionId);
-        const name = meta?.sourceName || collectionId;
+        const name = meta?.sourceName || parseRegistryKey(collectionId).collectionId;
 
         collections.push({ id: collectionId, name });
     }
@@ -452,8 +461,10 @@ export function initializeWorldInfoIntegration(settings) {
 
 // Only the generation interceptor arms a scan. ST also loads entries for
 // chat preloading, dry runs and other extensions.
+const worldInfoRun = retrievalRun('World Info retrieval');
 let pendingChatId = null;
 export function beginWorldInfoScan(type) {
+    worldInfoRun.cancel();
     pendingChatId = type === 'quiet' ? null : getCurrentChatId();
 }
 
@@ -463,6 +474,14 @@ export function beginWorldInfoScan(type) {
  * @param {object} settings VectHare settings
  */
 export async function applySemanticEntriesToPrompt(chat, settings, activeEntries = []) {
+    let inserted = [];
+    const completed = await worldInfoRun.run(async (signal, current) => {
+        inserted = await injectSemanticEntries(chat, settings && { ...settings, embedding_signal: signal }, activeEntries, current);
+    });
+    return completed ? inserted : [];
+}
+
+async function injectSemanticEntries(chat, settings, activeEntries, current) {
     try {
         // This event runs once per generation. Clear the prior generation's
         // value first so disabled activation and zero-hit searches cannot leak
@@ -475,12 +494,12 @@ export async function applySemanticEntriesToPrompt(chat, settings, activeEntries
         const normalizedActiveEntries = normalizeActiveLorebookEntries(activeEntries);
 
         const recentMessages = chat
-            .filter(m => !m.is_system)
+            .filter(m => !m.is_system && !m.is_hidden && !m.extra?.tool_invocations)
             .slice(-(settings.world_info_query_depth || 3))
             .map(m => (m.mes || '').toString());
 
         const entries = await getSemanticWorldInfoEntries(recentMessages, normalizedActiveEntries, settings);
-        if (!entries || entries.length === 0) {
+        if (!current() || !entries || entries.length === 0) {
             return [];
         }
 

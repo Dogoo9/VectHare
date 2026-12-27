@@ -39,11 +39,12 @@ import {
 } from './providers.js';
 import { applyKeywordBoosts, getOverfetchAmount } from './keyword-boost.js';
 import { applyBM25Scoring } from './bm25-scorer.js';
-import { hybridSearch } from './hybrid-search.js';
+import { hybridSearch, hybridCandidateLimit, usesNativeHybrid } from './hybrid-search.js';
 import { indexLexicalItems, deleteLexicalItems, purgeLexicalIndex, searchLexicalIndex } from './lexical-index.js';
 import { assertWritableEmbedding, collectionStorageKey, storageSettings } from './collection-portability.js';
-import { embedLocal } from '../providers/local-embeddings.js';
+import { embedLocal, embeddingUrl } from '../providers/local-embeddings.js';
 import { resolveCollectionSettings, physicalCollectionId, embeddingProfileKey, collectionMutation } from './collection-runtime.js';
+import { pluginRequest } from '../backends/similharity-backend.js';
 import { getStorageHashes } from './storage-hashes.js';
 import { completeLexicalCoverage } from './lexical-index.js';
 import AsyncUtils from '../utils/async-utils.js';
@@ -55,12 +56,16 @@ import {
     RETRY_MAX_DELAY_MS,
     RETRY_BACKOFF_MULTIPLIER,
 } from './constants.js';
-import { qdrantTarget } from '../backends/qdrant.js';
-import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
 
 // Get shared WebLLM provider singleton (lazy-initialized)
 const webllmProvider = getWebLlmProvider();
+
+export function embeddingBatchSize(settings, limit = 100) {
+    const local = ['transformers', 'ollama'].includes(settings.source);
+    const configured = Math.trunc(settings.insert_batch_size ?? 50);
+    return Math.min(limit, local ? 16 : 100, Math.max(1, configured || 1));
+}
 
 function usesClientEmbeddings(settings) {
     return ['webllm', 'koboldcpp', 'bananabread'].includes(settings.source) || !!settings.local_embedding_profile;
@@ -97,7 +102,9 @@ async function embedQueryVector(searchText, settings) {
 
 /** Lexical-only search result for one collection. */
 function lexicalResult(collectionId, searchText, topK, settings) {
-    const matches = searchLexicalIndex(collectionStorageKey(collectionId, settings), searchText, topK);
+    const matches = searchLexicalIndex(collectionStorageKey(collectionId, settings), searchText, topK, {
+        k1: settings.bm25_k1 ?? 1.5, b: settings.bm25_b ?? 0.75,
+    });
     return {
         hashes: matches.map(item => item.hash),
         metadata: matches.map(item => ({ ...item.metadata, bm25Score: item.bm25Score, retrievalMode: 'lexical-only', score: undefined })),
@@ -107,7 +114,7 @@ function lexicalResult(collectionId, searchText, topK, settings) {
 /** Applies keyword/BM25 scoring to raw backend results and returns { hashes, metadata }. */
 function scoreBackendResults(rawResults, searchText, topK, settings, overfetchAmount) {
     const resultsForBoost = rawResults.metadata.map((meta, idx) => ({
-        hash: meta.hash || rawResults.hashes[idx],
+        hash: meta.hash ?? rawResults.hashes[idx],
         score: meta.score || 0,
         metadata: meta,
         text: meta.text || '',
@@ -118,7 +125,7 @@ function scoreBackendResults(rawResults, searchText, topK, settings, overfetchAm
         metadata: finalResults.map(r => ({
             ...r.metadata,
             score: r.score,
-            originalScore: r.originalScore || r.vectorScore,
+            originalScore: r.originalScore ?? r.vectorScore,
             keywordBoost: r.keywordBoost,
             bm25Score: r.bm25Score,
             normalizedBM25: r.normalizedBM25,
@@ -150,6 +157,7 @@ async function withHealthInvalidation(operation, settings) {
     try {
         return await operation();
     } catch (error) {
+        if (error.name === 'AbortError') throw error;
         // Invalidate health cache for the backend that failed
         const backendName = settings?.vector_backend || 'standard';
         invalidateBackendHealth(backendName, error);
@@ -172,6 +180,7 @@ class DynamicRateLimiter {
      * @returns {Promise<any>} Result of the function
      */
     async execute(fn, settings) {
+        settings.embedding_signal?.throwIfAborted();
         const maxCalls = settings.rate_limit_calls || 0; // 0 = disabled
         const intervalMs = (settings.rate_limit_interval || 60) * 1000;
 
@@ -190,7 +199,7 @@ class DynamicRateLimiter {
 
             if (waitTime > 0) {
                 logger.debug(`VectHare: Rate limit reached. Waiting ${Math.round(waitTime / 1000)}s...`);
-                await AsyncUtils.sleep(waitTime + 100); // Add small buffer
+                await AsyncUtils.sleep(waitTime + 100, settings.embedding_signal); // Add small buffer
             }
 
             // Recursive call to re-check
@@ -413,6 +422,7 @@ async function createWebLlmEmbeddings(items, settings) {
         return result;
     }, {
         ...RETRY_CONFIG,
+        signal: settings.embedding_signal,
         onRetry: (attempt, error) => {
             console.warn(`VectHare: WebLLM embedding retry ${attempt} - ${error.message}`);
         }
@@ -464,7 +474,6 @@ async function createBananaBreadEmbeddings(items, settings) {
     return await dynamicRateLimiter.execute(async () => {
         return await AsyncUtils.retry(async () => {
             const serverUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : 'http://localhost:8008';
-            const cleanUrl = serverUrl.replace(/\/$/, '');
 
             const headers = {
                 'Content-Type': 'application/json',
@@ -475,7 +484,8 @@ async function createBananaBreadEmbeddings(items, settings) {
                 headers['Authorization'] = `Bearer ${settings.bananabread_api_key}`;
             }
 
-            const fetchPromise = fetch(`${cleanUrl}/v1/embeddings`, {
+            const fetchPromise = fetch(embeddingUrl(serverUrl), {
+                signal: settings.embedding_signal,
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify({
@@ -517,6 +527,7 @@ async function createBananaBreadEmbeddings(items, settings) {
             };
         }, {
             ...RETRY_CONFIG,
+            signal: settings.embedding_signal,
             onRetry: (attempt, error) => {
                 console.warn(`VectHare: BananaBread embedding retry ${attempt} - ${error.message}`);
             }
@@ -598,38 +609,7 @@ export function throwIfSourceInvalid(settings) {
  */
 async function getSavedHashesResolved(collectionId, settings, includeMetadata = false) {
     const routed = storageSettings(settings);
-    const hashes = await getStorageHashes(collectionId, routed);
-
-    if (!includeMetadata) {
-        return hashes;
-    }
-
-    // Use unified chunks API to get full metadata (works with all backends)
-    try {
-        const backendName = routed.vector_backend || 'standard';
-        const response = await pluginRequest('/chunks/list', { body: {
-                backend: backendName === 'standard' ? 'vectra' : backendName,
-                ...(backendName === 'qdrant' ? qdrantTarget(collectionId, routed) : { collectionId }),
-                source: routed.source || 'transformers',
-                model: routed.model || '',
-                limit: 10000
-            } });
-
-        if (response.ok) {
-            const data = await response.json();
-            if (data.success && data.items) {
-                return {
-                    hashes: hashes,
-                    metadata: data.items.map(item => item.metadata || item)
-                };
-            }
-        }
-    } catch (error) {
-        console.warn('VectHare: Failed to get full metadata from chunks API, returning hashes only', error);
-    }
-
-    // Fallback: return hashes as array (old format)
-    return hashes;
+    return getStorageHashes(collectionId, routed, includeMetadata);
 }
 
 /**
@@ -665,12 +645,9 @@ async function insertVectorItemsResolved(collectionId, items, settings, onProgre
             await streamEmbeddingsAndWrite(backend, collectionId, items, textStrings, settings, onProgress, routed);
         } else {
             requirePrecomputedForReassignment(settings, routed);
-            // Server-side embeddings - backend handles everything
-            // VEC-6: Use configurable batch size for optimized bulk inserts
-            // Some providers need smaller batches - Ollama and Transformers work best with batch size of 1
-            const smallBatchProviders = ['transformers', 'ollama'];
-            const configuredBatchSize = settings.insert_batch_size || 50;
-            const BATCH_SIZE = smallBatchProviders.includes(settings.source) ? 1 : configuredBatchSize;
+            // Both host and plugin support ordered batches. Limit local
+            // model batches so a long chat never becomes one large request.
+            const BATCH_SIZE = embeddingBatchSize(settings);
             const batches = chunkArray(items, BATCH_SIZE);
 
             const hasRateLimit = settings.rate_limit_calls > 0;
@@ -679,8 +656,9 @@ async function insertVectorItemsResolved(collectionId, items, settings, onProgre
             for (let i = 0; i < batches.length; i++) {
                 const processBatch = async () => {
                     await AsyncUtils.retry(async () => {
+                        settings.embedding_signal?.throwIfAborted();
                         await backend.insertVectorItems(collectionId, batches[i], routed);
-                    }, RETRY_CONFIG);
+                    }, { ...RETRY_CONFIG, signal: settings.embedding_signal });
                 };
 
                 // Apply rate limiting if configured, otherwise execute directly
@@ -719,7 +697,7 @@ async function insertVectorItemsResolved(collectionId, items, settings, onProgre
  */
 async function streamEmbeddingsAndWrite(backend, collectionId, items, textStrings, settings, onProgress, routed = settings) {
     // VEC-6: Use configurable batch size for optimized bulk inserts
-    const EMBEDDING_BATCH_SIZE = settings.insert_batch_size || 50;
+    const EMBEDDING_BATCH_SIZE = Math.max(1, Math.trunc(settings.insert_batch_size) || 50);
     let totalProcessed = 0;
     const totalBatches = Math.ceil(textStrings.length / EMBEDDING_BATCH_SIZE);
 
@@ -727,6 +705,7 @@ async function streamEmbeddingsAndWrite(backend, collectionId, items, textString
 
     // Process embeddings in batches
     for (let i = 0; i < textStrings.length; i += EMBEDDING_BATCH_SIZE) {
+        settings.embedding_signal?.throwIfAborted();
         const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textStrings.length);
         const batchTextStrings = textStrings.slice(i, batchEnd);
         const batchItems = items.slice(i, batchEnd);
@@ -739,8 +718,9 @@ async function streamEmbeddingsAndWrite(backend, collectionId, items, textString
         try {
             additionalArgs = await AsyncUtils.retry(async () => {
                 return await getAdditionalArgs(batchTextStrings, settings);
-            }, RETRY_CONFIG);
+            }, { ...RETRY_CONFIG, signal: settings.embedding_signal });
         } catch (error) {
+            settings.embedding_signal?.throwIfAborted();
             throw new Error(`VectHare: Failed to generate embeddings for batch ${batchNum} after retries: ${error.message}`);
         }
 
@@ -768,7 +748,7 @@ async function streamEmbeddingsAndWrite(backend, collectionId, items, textString
                 itemsToWrite.push(batchItems[j]);
             } else {
                 missingEmbeddings++;
-                console.warn(`VectHare: No embedding found for item ${i + j}, text: "${text.substring(0, 50)}..."`);
+                console.warn(`VectHare: No embedding found for item ${i + j}`);
             }
         }
 
@@ -780,9 +760,10 @@ async function streamEmbeddingsAndWrite(backend, collectionId, items, textString
         logger.debug(`VectHare: Writing batch ${batchNum} to database (${itemsToWrite.length} items)`);
         try {
             await AsyncUtils.retry(async () => {
+                settings.embedding_signal?.throwIfAborted();
                 requirePrecomputedForReassignment(settings, routed, itemsToWrite[0]?.vector, backend);
                 await backend.insertVectorItems(collectionId, itemsToWrite, routed);
-            }, RETRY_CONFIG);
+            }, { ...RETRY_CONFIG, signal: settings.embedding_signal });
         } catch (error) {
             throw new Error(`VectHare: Failed to write batch ${batchNum} to database after retries: ${error.message}`);
         }
@@ -845,6 +826,7 @@ async function queryCollectionResolved(collectionId, searchText, topK, settings)
     const backend = await getBackend(routed);
     const backendName = settings?.vector_backend || 'standard';
     const queryVector = await embedQueryVector(searchText, settings);
+    settings.embedding_signal?.throwIfAborted();
     requirePrecomputedForReassignment(settings, routed, queryVector, backend);
 
     const queryStart = Date.now();
@@ -877,8 +859,8 @@ function scoreResults(resultsForBoost, searchText, topK, settings, overfetchAmou
     if (scoringMethod === 'bm25') {
         // Use BM25 scoring only
         const bm25Results = applyBM25Scoring(resultsForBoost, searchText, {
-            k1: settings.bm25_k1 || 1.5,
-            b: settings.bm25_b || 0.75,
+            k1: settings.bm25_k1 ?? 1.5,
+            b: settings.bm25_b ?? 0.75,
             alpha: 0.5,
             beta: 0.5
         });
@@ -889,8 +871,8 @@ function scoreResults(resultsForBoost, searchText, topK, settings, overfetchAmou
         const keywordBoostLimit = safeOverfetchAmount;
         const keywordBoosted = applyKeywordBoosts(resultsForBoost, searchText, keywordBoostLimit);
         const hybridResults = applyBM25Scoring(keywordBoosted, searchText, {
-            k1: settings.bm25_k1 || 1.5,
-            b: settings.bm25_b || 0.75,
+            k1: settings.bm25_k1 ?? 1.5,
+            b: settings.bm25_b ?? 0.75,
             alpha: 0.6,
             beta: 0.4
         });
@@ -914,8 +896,18 @@ function scoreResults(resultsForBoost, searchText, topK, settings, overfetchAmou
  */
 async function queryMultipleCollectionsResolved(collectionIds, searchText, topK, threshold, settings) {
     if (settings.retrieval_mode === 'lexical_only') {
-        await Promise.all(collectionIds.map(id => requireCompleteLexical(id, settings)));
-        return Object.fromEntries(collectionIds.map(id => [id, lexicalResult(id, searchText, topK, settings)]));
+        const results = {};
+        await AsyncUtils.parallel(collectionIds.map(id => async () => {
+            try {
+                await requireCompleteLexical(id, settings);
+                results[id] = lexicalResult(id, searchText, topK, settings);
+            } catch (error) {
+                settings.embedding_signal?.throwIfAborted();
+                if (collectionIds.length === 1) throw error;
+                results[id] = { hashes: [], metadata: [], error: error.message };
+            }
+        }), 4);
+        return results;
     }
     const totalStart = performance.now();
     const routed = routedSettings(settings);
@@ -926,6 +918,7 @@ async function queryMultipleCollectionsResolved(collectionIds, searchText, topK,
     const embeddingStart = performance.now();
     const queryVector = await embedQueryVector(searchText, settings);
     const queryEmbeddingMs = performance.now() - embeddingStart;
+    settings.embedding_signal?.throwIfAborted();
     requirePrecomputedForReassignment(settings, routed, queryVector, backend);
 
     const withTimings = (results, backendSearchMs) => Object.defineProperty(results, '_timings', {
@@ -936,11 +929,25 @@ async function queryMultipleCollectionsResolved(collectionIds, searchText, topK,
     const backendStart = performance.now();
     if (settings.hybrid_search_enabled) {
         const processedResults = {};
+        let dense;
+        if (collectionIds.length > 1 && !usesNativeHybrid(backend, routed, queryVector)) {
+            // The remote provider embeds a query per request. Share its dense
+            // ranking within one physical embedding profile, then fuse locally.
+            try {
+                dense = await backend.queryMultipleCollections(collectionIds, searchText, hybridCandidateLimit(topK), 0, routed, queryVector);
+            } catch (error) {
+                settings.embedding_signal?.throwIfAborted();
+                recordError(backendName, error);
+                dense = Object.fromEntries(collectionIds.map(id => [id, { hashes: [], metadata: [], error: error.message }]));
+            }
+        }
         const concurrency = Math.max(1, Math.min(8, Number(settings.multi_query_concurrency) || 4));
         await AsyncUtils.parallel(collectionIds.map(collectionId => async () => {
             const queryStart = Date.now();
             try {
-                processedResults[collectionId] = await hybridSearch(collectionId, searchText, topK, routed, { queryVector });
+                settings.embedding_signal?.throwIfAborted();
+                const denseResults = dense ? dense[collectionId] ?? { hashes: [], metadata: [] } : undefined;
+                processedResults[collectionId] = await hybridSearch(collectionId, searchText, topK, routed, { queryVector, denseResults });
                 recordQuery(backendName, Date.now() - queryStart);
             } catch (error) {
                 console.warn(`[VectHare] Hybrid search failed for ${collectionId}:`, error.message);
@@ -967,7 +974,7 @@ async function queryMultipleCollectionsResolved(collectionIds, searchText, topK,
     const processedResults = {};
     for (const [collectionId, collectionResults] of Object.entries(rawResults)) {
         processedResults[collectionId] = collectionResults?.metadata
-            ? scoreBackendResults(collectionResults, searchText, topK, settings, overfetchAmount)
+            && !collectionResults.error ? scoreBackendResults(collectionResults, searchText, topK, settings, overfetchAmount)
             : collectionResults;
     }
     return withTimings(processedResults, backendSearchMs);
@@ -1025,13 +1032,20 @@ async function purgeFileVectorIndexResolved(collectionId, settings) {
  */
 async function updateChunkTextResolved(collectionId, hash, newText, settings) {
     assertWritableEmbedding(settings);
-    const routed = storageSettings(settings);
+    const routed = routedSettings(settings);
     const backend = await getBackend(routed);
     let result;
     if (usesClientEmbeddings(settings)) {
         throw new Error('Safe text editing with client-generated vectors requires an upstream atomic chunk vector update. Rebuild into a new collection to change text; no chunk was modified.');
     } else {
         requirePrecomputedForReassignment(settings, routed);
+        // Older servers change the identifier during PATCH, orphaning
+        // local settings, group links and lexical rows. Check before editing.
+        const response = await pluginRequest('/health', { signal: settings.embedding_signal });
+        if (!response.ok || !(await response.json()).features?.includes('stable-hash-edits')) {
+            const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+            throw new Error(t`Text editing requires Similharity 3.3 or later. Restart SillyTavern after updating.`);
+        }
         result = await backend.updateChunkText(collectionId, hash, newText, routed);
     }
     indexLexicalItems(collectionStorageKey(collectionId, settings), [{ hash, text: newText }]);
@@ -1109,18 +1123,34 @@ async function requireCompleteLexical(id, settings) {
 
 export async function queryMultipleCollections(collectionIds, searchText, topK, threshold, settings) {
     const groups = new Map();
-    for (const logicalId of collectionIds) {
-        const resolved = resolveCollectionSettings(logicalId, settings);
-        const key = embeddingProfileKey(resolved);
-        if (!groups.has(key)) groups.set(key, { settings: resolved, entries: [] });
-        groups.get(key).entries.push({ logicalId, id: physicalCollectionId(logicalId, resolved) });
-    }
     const results = {};
+    const fail = (id, error) => {
+        settings.embedding_signal?.throwIfAborted();
+        if (collectionIds.length === 1) throw error;
+        results[id] = { hashes: [], metadata: [], error: error.message };
+    };
+    for (const logicalId of new Set(collectionIds)) {
+        try {
+            const resolved = resolveCollectionSettings(logicalId, settings);
+            const key = embeddingProfileKey(resolved);
+            if (!groups.has(key)) groups.set(key, { settings: resolved, entries: [] });
+            groups.get(key).entries.push({ logicalId, id: physicalCollectionId(logicalId, resolved) });
+        } catch (error) {
+            fail(logicalId, error);
+        }
+    }
     const timings = { queryEmbeddingMs: 0, backendSearchMs: 0, totalRetrievalMs: 0 };
-    for (const group of groups.values()) {
-        const raw = await queryMultipleCollectionsResolved([...new Set(group.entries.map(e => e.id))], searchText, topK, threshold, { ...group.settings, collection_locator: group.settings.collection_locator ? { ...group.settings.collection_locator, collectionId: undefined } : null });
-        for (const entry of group.entries) results[entry.logicalId] = raw[entry.id] || { hashes: [], metadata: [] };
-        for (const field of Object.keys(timings)) timings[field] += raw._timings?.[field] || 0;
+    for (const { settings: profile, entries } of groups.values()) {
+        settings.embedding_signal?.throwIfAborted();
+        try {
+            const ids = [...new Set(entries.map(entry => entry.id))];
+            const collection_locator = profile.collection_locator ? { ...profile.collection_locator, collectionId: undefined } : null;
+            const raw = await queryMultipleCollectionsResolved(ids, searchText, topK, threshold, { ...profile, collection_locator });
+            for (const entry of entries) results[entry.logicalId] = raw[entry.id] || { hashes: [], metadata: [] };
+            for (const field of Object.keys(timings)) timings[field] += raw._timings?.[field] || 0;
+        } catch (error) {
+            for (const entry of entries) fail(entry.logicalId, error);
+        }
     }
     Object.defineProperty(results, '_timings', { value: timings, enumerable: false });
     return results;

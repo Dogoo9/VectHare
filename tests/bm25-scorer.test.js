@@ -409,6 +409,7 @@ describe('BM25Scorer with Field Boosting', () => {
 
         // With field boosting, doc with "fox" in title should score higher
         expect(boostResults[0].index).toBe(0);
+        expect(noBoostResults[0].index).toBe(1);
     });
 
     it('should boost tag matches', () => {
@@ -563,4 +564,34 @@ describe('IDF Calculation', () => {
 
         expect(rareIdf).toBeGreaterThan(commonIdf);
     });
+});
+
+describe('RP text and document statistics', () => {
+    it('preserves word frequency in documents and deduplicates query terms', () => {
+        const scorer = createBM25Scorer([{ text: 'key key key' }, { text: 'key box map' }]);
+        expect(scorer.documentTermFreqs[0].get('key')).toBe(3);
+        expect(scorer.documentLengths).toEqual([3, 3]);
+        expect(tokenize('key key')).toEqual(['key']);
+        expect(scorer.search('key')[0].score).toBeGreaterThan(scorer.search('key')[1].score);
+    });
+
+    it('matches unspaced scripts, composed names and non-Latin words', () => {
+        expect(tokenizeSimple('Élodie')).toEqual(tokenizeSimple('E\u0301LODIE'));
+        expect(tokenizeSimple('钥匙放进了茶壶里')).toContain('钥匙');
+        expect(tokenize('鍵は青い急須の中')).toContain('鍵');
+        expect(tokenize('Мария')).toEqual(['мария']);
+    });
+
+    it('scores titles even with empty content and handles missing vector scores', () => {
+        const scorer = createBM25Scorer([{ text: '', title: 'Mara' }], { fieldBoosting: true });
+        expect(scorer.search('Mara')[0].score).toBeGreaterThan(0);
+        const rows = applyBM25Scoring([{ text: 'Mara' }, { text: 'castle' }], 'Mara');
+        expect(rows[0].score).toBeCloseTo(0.5);
+        expect(rows[1].score).toBe(0);
+    });
+});
+
+it('keeps verified native matches above their verified lower bound during BM25 reranking', () => {
+    const rows = applyBM25Scoring([{ text: 'A path.', score: 0.55, metadata: { scoreUnavailable: true } }], 'different query');
+    expect(rows[0].score).toBe(0.55);
 });

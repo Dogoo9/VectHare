@@ -12,13 +12,15 @@
 
 import { getContentType, getContentTypeDefaults, hasFeature } from './content-types.js';
 import { chunkText } from './chunking.js';
-import { insertVectorItems } from './core-vector-api.js';
+import { deleteVectorItems, getSavedHashes, insertVectorItems } from './core-vector-api.js';
 import { setCollectionMeta, getDefaultDecayForType } from './collection-metadata.js';
-import { registerCollection } from './collection-loader.js';
-import { getBackend } from '../backends/backend-manager.js';
+import { chatSyncTarget, registerCollection } from './collection-loader.js';
+import { resolveCollectionSettings, collectionMetadataKey, physicalCollectionId } from './collection-runtime.js';
+import { substituteParams } from '../../../../../script.js';
 // Import from collection-ids.js - single source of truth for collection ID operations
 import {
     buildChatCollectionId,
+    COLLECTION_PREFIXES,
     buildLorebookCollectionId,
     buildCharacterCollectionId,
     buildDocumentCollectionId,
@@ -36,15 +38,54 @@ import { logger } from '../utils/logger.js';
  * @param {string} params.contentType - Content type ID
  * @param {object} params.source - Source data
  * @param {object} params.settings - Type-specific settings
- * @returns {Promise<{success: boolean, chunkCount: number, collectionId: string}>}
+ * @param {Function} [params.confirmReplace] Confirm replacing the current chat index
+ * @returns {Promise<{success: boolean, cancelled?: boolean, chunkCount?: number, collectionId?: string}>}
  */
-export async function vectorizeContent({ contentType, source, settings }) {
+export async function vectorizeContent({ contentType, source, settings, confirmReplace }) {
     const type = getContentType(contentType);
     if (!type) {
         throw new Error(`Unknown content type: ${contentType}`);
     }
 
     const sourceName = source.name || source.filename || source.id || contentType;
+    const liveChat = contentType === 'chat' && source.type === 'current';
+    const t = getContext()?.t ?? String.raw;
+    const chatId = liveChat && buildChatCollectionId();
+    const selected = liveChat && chatSyncTarget(chatId);
+    // SillyTavern edits and swipes can change a message in place.
+    const history = liveChat && source.content.map(m => ({
+        text: m.mes, hidden: m.is_hidden, system: m.is_system, user: m.is_user, name: m.name,
+        fileLength: m.extra?.fileLength, tool: !!m.extra?.tool_invocations, ghosted: m.extra?.sc_ghosted,
+    }));
+    const checkChat = () => {
+        if (!liveChat) return;
+        const context = getContext();
+        if (!chatId || chatId !== buildChatCollectionId() || selected !== chatSyncTarget(chatId)
+            || context.chatId !== source.id || context.chat !== source.content || history.length !== context.chat.length
+            || history.some((entry, index) => {
+                const m = context.chat[index];
+                return !m || entry.text !== m.mes || entry.hidden !== m.is_hidden || entry.system !== m.is_system
+                    || entry.user !== m.is_user || entry.name !== m.name || entry.fileLength !== m.extra?.fileLength
+                    || entry.tool !== !!m.extra?.tool_invocations || entry.ghosted !== m.extra?.sc_ghosted;
+            })) {
+            throw new Error(t`The active chat changed. Reopen the vectorizer.`);
+        }
+    };
+    checkChat();
+    const target = selected || generateCollectionId(contentType, source, settings);
+    // Bind the selected backend, model and provider before any asynchronous work.
+    const vecthareSettings = resolveCollectionSettings(target, extension_settings.vecthare);
+    const collectionId = physicalCollectionId(target, vecthareSettings);
+    const key = collectionMetadataKey(collectionId, vecthareSettings);
+    let previous;
+    if (liveChat && confirmReplace) {
+        previous = await getSavedHashes(collectionId, vecthareSettings);
+        checkChat();
+        if (previous.length && !await confirmReplace(previous.length, key)) {
+            return { success: false, cancelled: true };
+        }
+        checkChat();
+    }
     progressTracker.show(`Vectorizing ${type.label || contentType}`, 4, 'Steps');
     progressTracker.updateCurrentItem(sourceName);
 
@@ -56,10 +97,11 @@ export async function vectorizeContent({ contentType, source, settings }) {
         // Step 2: Prepare and chunk
         progressTracker.updateProgress(2, 'Chunking content...');
         const preparedContent = await prepareContent(contentType, rawContent, settings);
-        const chunks = await chunkText(preparedContent.text || preparedContent, {
+        const chunks = await chunkText(preparedContent.text ?? preparedContent, {
             strategy: settings.strategy || type.defaultStrategy,
             chunkSize: settings.chunkSize || type.defaults.chunkSize,
             chunkOverlap: settings.chunkOverlap || type.defaults.chunkOverlap,
+            batchSize: Math.max(1, Math.trunc(settings.batchSize) || 4),
         });
 
         if (chunks.length === 0) {
@@ -68,7 +110,7 @@ export async function vectorizeContent({ contentType, source, settings }) {
 
         // Log chunking results for debugging
         const chunkLengths = chunks.map(c => (typeof c === 'string' ? c : c.text || '').length);
-        const maxChunkLen = Math.max(...chunkLengths);
+        const maxChunkLen = chunkLengths.reduce((largest, length) => Math.max(largest, length), 0);
         const avgChunkLen = Math.round(chunkLengths.reduce((a, b) => a + b, 0) / chunkLengths.length);
         logger.debug(`VectHare: Chunked "${sourceName}" into ${chunks.length} chunks (avg: ${avgChunkLen} chars, max: ${maxChunkLen} chars)`);
 
@@ -76,63 +118,42 @@ export async function vectorizeContent({ contentType, source, settings }) {
 
         // Step 3: Enrich and hash
         progressTracker.updateProgress(3, 'Processing chunks...');
-        const collectionId = generateCollectionId(contentType, source, settings);
-        
-        // Get full extension settings for keyword extraction (includes custom_stopwords)
-        const vecthareSettings = extension_settings.vecthare;
-        
         const enrichedChunks = enrichChunks(chunks, contentType, source, settings, preparedContent, vecthareSettings);
-        const hashedChunks = enrichedChunks.map(chunk => ({
+        const hashedChunks = enrichedChunks.map((chunk, index) => ({
             ...chunk,
-            hash: getStringHash(chunk.text),
+            hash: preparedContent.messageHashes?.[index] ?? getStringHash(chunk.text),
         }));
+        const desired = new Map(hashedChunks.map(chunk => [String(chunk.hash), chunk]));
+        const stored = new Set(previous?.map(String));
+        const pending = previous ? [...desired.values()].filter(row => !stored.has(String(row.hash))) : hashedChunks;
 
-        // Step 4: Insert into vector store (streaming: embed + write together)
+        // Keep the previous rows available until all replacement writes succeed.
+        // Only remove hashes from the snapshot the user explicitly confirmed.
         progressTracker.updateProgress(4, 'Processing chunks...');
-
-        // Ensure backend is initialized and healthy before attempting inserts.
-        // Some backends (Qdrant) require initialization which may fail
-        // if attempted lazily during insert; pre-initializing reduces first-run failures.
-        try {
-            await getBackend(vecthareSettings);
-        } catch (e) {
-            console.warn('VectHare: Backend initialization failed before insert, will still attempt insert:', e.message);
-            try {
-                progressTracker.addError(`Backend init failed: ${e.message}`);
-            } catch (_) {}
-            try {
-                toastr.error('Backend initialization failed: ' + e.message, 'VectHare');
-            } catch (_) {}
-        }
-
-        try {
-            await insertVectorItems(collectionId, hashedChunks, vecthareSettings, (embedded, total) => {
-            // Update progress with streaming count
-            logger.debug(`[Content Vectorization] Processing progress callback: ${embedded}/${total}`);
-            progressTracker.updateEmbeddingProgress(embedded, total);
-
-            // Streaming approach: embedding and writing happen together
-            progressTracker.updateCurrentItem(`Processing: ${embedded}/${total} chunks (${total - embedded} remaining)`);
+        checkChat();
+        if (pending.length) {
+            await insertVectorItems(collectionId, pending, vecthareSettings, (embedded, total) => {
+                progressTracker.updateEmbeddingProgress(embedded, total);
+                progressTracker.updateCurrentItem(`Processing: ${embedded}/${total} chunks (${total - embedded} remaining)`);
             });
-        } catch (error) {
-            // Surface insert errors to the UI so users see why vectorization may have failed
-            console.error('VectHare: insertVectorItems failed', error);
-            try {
-                progressTracker.addError(error.message || String(error));
-            } catch (_) {}
-            try {
-                toastr.error('Failed to write embeddings: ' + (error.message || String(error)), 'VectHare');
-            } catch (_) {}
-            // Re-throw so outer handler records completion state and any callers can react
-            throw error;
+        }
+        checkChat();
+        const stale = previous?.filter(hash => !desired.has(String(hash)));
+        if (stale?.length) {
+            const saved = new Set((await getSavedHashes(collectionId, vecthareSettings)).map(String));
+            checkChat();
+            if ([...desired.keys()].some(hash => !saved.has(hash))) {
+                throw new Error(t`Could not verify all replacement chunks.`);
+            }
+            await deleteVectorItems(collectionId, stale, vecthareSettings);
         }
 
         // Save collection metadata
-        setCollectionMeta(collectionId, {
+        setCollectionMeta(key, {
             contentType,
             sourceName,
             scope: settings.scope || 'global',
-            chunkCount: hashedChunks.length,
+            chunkCount: desired.size,
             createdAt: new Date().toISOString(),
             settings: {
                 strategy: settings.strategy,
@@ -144,14 +165,14 @@ export async function vectorizeContent({ contentType, source, settings }) {
         });
 
         // Register collection in the registry so it's discoverable
-        registerCollection(collectionId);
+        registerCollection(key);
         logger.debug(`VectHare: Registered collection ${collectionId}`);
 
-        progressTracker.complete(true, `Vectorized ${hashedChunks.length} chunks`);
+        progressTracker.complete(true, `Vectorized ${desired.size} chunks`);
 
         return {
             success: true,
-            chunkCount: hashedChunks.length,
+            chunkCount: desired.size,
             collectionId,
         };
     } catch (error) {
@@ -242,7 +263,7 @@ async function resolveSource(contentType, source) {
 
         case 'current':
             // For chat type - content is passed directly
-            return { content: source.content, name: source.name, messages: source.content };
+            return { content: source.content, name: source.name, messages: source.content, live: true };
 
         default:
             if (source.content) {
@@ -455,46 +476,33 @@ function prepareChatContent(rawContent, settings) {
         return { text: cleanText(String(messages)), type: 'text' };
     }
 
-    // Filter out system messages and empty messages
-    const validMessages = messages.filter(m => m.mes && !m.is_system);
-
-    // Apply text cleaning to messages
-    const cleanedMessages = cleanMessages(validMessages);
-
-    // Normalize messages to have consistent properties for chunking.js
-    const normalizedMessages = cleanedMessages.map((m, idx) => ({
+    // Match incremental sync identities even when cleaning changes the text.
+    const validMessages = [];
+    for (const [index, message] of messages.entries()) {
+        if (!message?.mes || message.is_hidden || message.extra?.tool_invocations ||
+            (message.is_system && !message.extra?.sc_ghosted)) continue;
+        const raw = String(message.mes).substring(message.extra?.fileLength || 0).trim();
+        if (!raw) continue;
+        validMessages.push({ ...message, index, mes: rawContent.live ? substituteParams(raw) : raw });
+    }
+    const cleanedMessages = cleanMessages(validMessages).filter(message => message.mes?.trim());
+    const normalizedMessages = cleanedMessages.map(m => ({
         text: m.mes,
         mes: m.mes,
         is_user: m.is_user,
         name: m.name,
-        index: idx,
-        id: m.send_date || m.id || idx,
+        index: m.index,
+        id: m.send_date || m.id || m.index,
     }));
 
-    // For per_message strategy - return array of messages for chunking.js
-    if (settings.strategy === 'per_message') {
+    const strategy = settings.strategy || getContentType('chat').defaultStrategy;
+    if (['per_message', 'conversation_turns', 'message_batch'].includes(strategy)) {
+        const originals = new Map(validMessages.map(m => [m.index, m.mes]));
         return {
             text: normalizedMessages,
             type: 'messages',
             messages: validMessages,
-        };
-    }
-
-    // For conversation_turns strategy - return array for chunking.js to pair
-    if (settings.strategy === 'conversation_turns') {
-        return {
-            text: normalizedMessages,
-            type: 'messages',
-            messages: validMessages,
-        };
-    }
-
-    // For message_batch strategy - return array for chunking.js to batch
-    if (settings.strategy === 'message_batch') {
-        return {
-            text: normalizedMessages,
-            type: 'messages',
-            messages: validMessages,
+            messageHashes: strategy === 'per_message' ? normalizedMessages.map(m => getStringHash(originals.get(m.index))) : undefined,
         };
     }
 
@@ -623,6 +631,10 @@ function generateCollectionId(contentType, source, settings) {
 
     switch (contentType) {
         case 'chat':
+            if (source.type === 'file') {
+                // An uploaded transcript must never reuse the open chat's index.
+                return `${COLLECTION_PREFIXES.VECTHARE_CHAT}import_${timestamp}`;
+            }
             // Use UUID-based ID (single source of truth)
             const chatCollectionId = buildChatCollectionId();
             if (chatCollectionId) {

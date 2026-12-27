@@ -1,117 +1,188 @@
-import { tokenizeSimple } from './bm25-scorer.js';
+import { tokenizeSimple, STOP_WORDS } from './bm25-scorer.js';
 
-const STORAGE_PREFIX = 'vecthare:lexical-index:';
+// Persist documents, rebuild postings once on cold load. Previous indexes
+// serialized every term, posting and embedding on each incremental chat write.
+const PREFIX = 'vecthare:lexical-index-v2:';
+const LEGACY = 'vecthare:lexical-index:';
+const SINGLE_USER = PREFIX + ':';
+const CACHE_SIZE = 12;
 const memoryIndexes = new Map();
+let currentAccount = () => '';
+
+/** '' = single-user ST, null = account lookup pending. Never adopt unowned data in multi-user mode. */
+export function configureLexicalAccount(resolve) {
+    currentAccount = resolve;
+}
+
+function scope() {
+    const user = currentAccount();
+    return user == null ? null : PREFIX + encodeURIComponent(user) + ':';
+}
 
 function storage() {
     try {
-        return typeof localStorage !== 'undefined' ? localStorage : null;
-    } catch (_) {
+        return globalThis.localStorage ?? null;
+    } catch {
         return null;
     }
 }
 
-function key(collectionId) {
-    return `${STORAGE_PREFIX}${encodeURIComponent(collectionId)}`;
-}
-
-function dictionary(value) {
-    // Terms and hashes are arbitrary strings, including "constructor" and
-    // "__proto__". They must never resolve to inherited Object properties.
-    return Object.assign(Object.create(null), value);
-}
-
+const dictionary = () => Object.create(null);
 function emptyIndex() {
     return {
-        version: 1, documentCount: 0,
+        version: 2, documentCount: 0, totalLength: 0,
         documentLengths: dictionary(), documentFrequencies: dictionary(),
         postings: dictionary(), documents: dictionary(),
     };
 }
 
-function restoreDictionaries(index) {
-    // JSON parsing restores Object.prototype, so apply this on every load as
-    // well as when creating a fresh index. The persisted format stays the same.
-    for (const field of ['documentLengths', 'documentFrequencies', 'postings', 'documents']) {
-        index[field] = dictionary(index[field]);
-    }
-    for (const term of Object.keys(index.postings)) {
-        index.postings[term] = dictionary(index.postings[term]);
+function remember(id, index, snapshot) {
+    const entry = { index, snapshot };
+    memoryIndexes.delete(id);
+    memoryIndexes.set(id, entry);
+    // Keep unsaved changes if a browser disabled storage or ran out of quota.
+    if (memoryIndexes.size > CACHE_SIZE) {
+        for (const [key, value] of memoryIndexes) {
+            if (value.snapshot != null) {
+                memoryIndexes.delete(key);
+                break;
+            }
+        }
     }
     return index;
 }
 
-export function loadLexicalIndex(collectionId) {
+function readIndex(collectionId) {
+    const prefix = scope();
+    if (!prefix) return null;
+    const suffix = encodeURIComponent(collectionId);
+    const id = prefix + suffix;
+    const cached = memoryIndexes.get(id);
     const persistent = storage();
-    if (persistent) {
-        try {
-            const value = persistent.getItem(key(collectionId));
-            if (value) return restoreDictionaries(JSON.parse(value));
-        } catch (error) {
-            console.warn('[LexicalIndex] Could not load persisted index:', error);
+    if (!persistent || cached?.snapshot === null) return cached?.index ?? null;
+    let snapshot;
+    try {
+        // Compare the serialized value for cross-tab, purge and import changes.
+        snapshot = persistent.getItem(id);
+        if (snapshot == null && prefix === SINGLE_USER) snapshot = persistent.getItem(LEGACY + suffix);
+        if (snapshot == null) {
+            memoryIndexes.delete(id);
+            return null;
         }
+        if (cached?.snapshot === snapshot) return remember(id, cached.index, snapshot);
+        const saved = JSON.parse(snapshot);
+        const docs = saved.version === 1 ? Object.values(saved.documents) : saved.documents;
+        if (!Array.isArray(docs)) throw new TypeError('Invalid document list');
+        const index = emptyIndex();
+        for (const doc of docs) addDocument(index, doc);
+        return remember(id, index, snapshot);
+    } catch (error) {
+        console.warn('[LexicalIndex] Could not read index:', error);
+        return snapshot == null ? cached?.index ?? null : remember(id, emptyIndex(), snapshot);
     }
-    return memoryIndexes.get(collectionId) || emptyIndex();
 }
 
-/** Coverage is checked against storage hashes, never inferred from a partial ANN result. */
+// Pre-namespace bare IDs only belong to the original single-user default.
+function bareAlias(collectionId) {
+    const prefix = 'standard:transformers::';
+    if (typeof collectionId !== 'string' || !collectionId.startsWith(prefix) || scope() !== SINGLE_USER) return null;
+    try {
+        const bare = decodeURIComponent(collectionId.slice(prefix.length));
+        return bare && !bare.includes(':') ? bare : null;
+    } catch {
+        return null;
+    }
+}
+
+export function loadLexicalIndex(collectionId, allowLegacyAlias = false) {
+    const current = readIndex(collectionId);
+    if (current) return current; // An intentional empty index suppresses any stale alias.
+    const alias = allowLegacyAlias && bareAlias(collectionId);
+    return (alias && readIndex(alias)) || emptyIndex();
+}
+
+/** Check actual storage identity, including duplicate/ambiguous hash lists. */
 export function completeLexicalCoverage(collectionId, hashes) {
     const index = loadLexicalIndex(collectionId);
-    return Array.isArray(hashes) && hashes.length === index.documentCount && hashes.every(hash => {
-        const item = index.documents[String(hash)];
-        return item && typeof item.text === 'string' && item.text.trim();
-    });
+    if (!Array.isArray(hashes) || hashes.length !== index.documentCount) return false;
+    const seen = new Set();
+    for (const hash of hashes) {
+        const key = String(hash);
+        if (hash == null || seen.has(key) || !index.documents[key]?.text.trim()) return false;
+        seen.add(key);
+    }
+    return true;
 }
 
 function save(collectionId, index) {
-    memoryIndexes.set(collectionId, index);
+    const prefix = scope();
+    if (!prefix) return;
+    const suffix = encodeURIComponent(collectionId);
+    const id = prefix + suffix;
     const persistent = storage();
+    let snapshot = null;
     if (persistent) {
         try {
-            persistent.setItem(key(collectionId), JSON.stringify(index));
+            const value = JSON.stringify({ version: 2, documents: Object.values(index.documents) });
+            persistent.setItem(id, value);
+            snapshot = value;
         } catch (error) {
-            console.warn('[LexicalIndex] Could not persist index; using the in-memory copy:', error);
+            // Leaving an older copy available can resurrect deleted dialogue on reload.
+            try { persistent.removeItem(id); } catch { /* storage blocked */ }
+            if (memoryIndexes.get(id)?.snapshot !== null) {
+                console.warn('[LexicalIndex] Storage unavailable. Keeping changes in memory.', error);
+            }
+        }
+        if (prefix === SINGLE_USER) {
+            try { persistent.removeItem(LEGACY + suffix); } catch { /* storage blocked */ }
         }
     }
+    remember(id, index, snapshot);
 }
 
 function removeDocument(index, hash) {
     const id = String(hash);
-    if (!index.documents[id]) return;
-    for (const term of Object.keys(index.postings)) {
-        if (index.postings[term][id] === undefined) continue;
+    const doc = index.documents[id];
+    if (!doc) return;
+    // Update only terms present in this document, independent of corpus size.
+    for (const term of new Set(tokenizeSimple(doc.text))) {
         delete index.postings[term][id];
-        index.documentFrequencies[term]--;
-        if (index.documentFrequencies[term] <= 0) {
+        if (--index.documentFrequencies[term] === 0) {
             delete index.documentFrequencies[term];
             delete index.postings[term];
         }
     }
+    index.totalLength -= index.documentLengths[id];
     delete index.documents[id];
     delete index.documentLengths[id];
     index.documentCount--;
 }
 
-/** Add or replace chunks in a collection's persistent inverted index. */
+function addDocument(index, item) {
+    if (item?.hash == null) return;
+    const id = String(item.hash);
+    removeDocument(index, id);
+    const text = typeof item.text === 'string' ? item.text : '';
+    const tokens = tokenizeSimple(text);
+    const document = { ...item, text };
+    // Embeddings belong to the backend, and can dwarf even a long passage.
+    delete document.vector;
+    delete document.embedding;
+    delete document.embeddings;
+    index.documents[id] = document;
+    index.documentLengths[id] = tokens.length;
+    index.totalLength += tokens.length;
+    index.documentCount++;
+    for (const term of tokens) {
+        const posting = index.postings[term] ??= dictionary();
+        if (!posting[id]) index.documentFrequencies[term] = (index.documentFrequencies[term] || 0) + 1;
+        posting[id] = (posting[id] || 0) + 1;
+    }
+}
+
 export function indexLexicalItems(collectionId, items) {
     const index = loadLexicalIndex(collectionId);
-    for (const item of items || []) {
-        if (item?.hash === undefined || item?.hash === null) continue;
-        removeDocument(index, item.hash);
-        const id = String(item.hash);
-        const text = typeof item.text === 'string' ? item.text : '';
-        const tokens = tokenizeSimple(text);
-        const frequencies = dictionary();
-        for (const token of tokens) frequencies[token] = (frequencies[token] || 0) + 1;
-        index.documents[id] = { ...item, hash: item.hash, text };
-        index.documentLengths[id] = tokens.length;
-        index.documentCount++;
-        for (const [term, frequency] of Object.entries(frequencies)) {
-            index.postings[term] ||= dictionary();
-            index.postings[term][id] = frequency;
-            index.documentFrequencies[term] = (index.documentFrequencies[term] || 0) + 1;
-        }
-    }
+    for (const item of items || []) addDocument(index, item);
     save(collectionId, index);
     return index;
 }
@@ -123,45 +194,118 @@ export function deleteLexicalItems(collectionId, hashes) {
 }
 
 export function purgeLexicalIndex(collectionId) {
-    memoryIndexes.delete(collectionId);
-    storage()?.removeItem(key(collectionId));
+    const prefix = scope();
+    if (!prefix) return;
+    const suffix = encodeURIComponent(collectionId);
+    const id = prefix + suffix;
+    // A default-namespace lookup can also use a pre-namespace bare ID. Never
+    // let such an alias revive a purged collection.
+    const alias = bareAlias(collectionId);
+    if (alias) purgeLexicalIndex(alias);
+    memoryIndexes.delete(id);
+    try {
+        const persistent = storage();
+        persistent?.removeItem(id);
+        if (prefix === SINGLE_USER) persistent?.removeItem(LEGACY + suffix);
+    } catch {
+        remember(id, emptyIndex(), null);
+    }
 }
 
 export function purgeAllLexicalIndexes() {
-    memoryIndexes.clear();
+    const prefix = scope();
+    if (!prefix) return;
+    for (const id of memoryIndexes.keys()) {
+        if (id.startsWith(prefix)) memoryIndexes.delete(id);
+    }
     const persistent = storage();
     if (!persistent) return;
-    const keys = [];
-    for (let i = 0; i < persistent.length; i++) {
-        const itemKey = persistent.key(i);
-        if (itemKey?.startsWith(STORAGE_PREFIX)) keys.push(itemKey);
+    for (let i = persistent.length - 1; i >= 0; i--) {
+        const key = persistent.key(i);
+        if (key?.startsWith(prefix) || (prefix === SINGLE_USER && key?.startsWith(LEGACY))) persistent.removeItem(key);
     }
-    keys.forEach(itemKey => persistent.removeItem(itemKey));
 }
 
-/** Generate lexical candidates from the complete maintained collection index. */
+const compare = (a, b) => b.score - a.score || a.id.localeCompare(b.id);
+
+// Keep only the best candidates. The worst retained result sits at the root,
+// so a low-scoring match needs one comparison and no metadata allocation.
+function shortlist(scores, size) {
+    const heap = [];
+    for (const [id, score] of scores) {
+        const row = { id, score };
+        if (heap.length < size) {
+            let i = heap.length;
+            while (i && compare(heap[(i - 1) >> 1], row) < 0) {
+                heap[i] = heap[(i - 1) >> 1];
+                i = (i - 1) >> 1;
+            }
+            heap[i] = row;
+        } else if (compare(row, heap[0]) < 0) {
+            let i = 0;
+            while (2 * i + 1 < size) {
+                let child = 2 * i + 1;
+                if (child + 1 < size && compare(heap[child], heap[child + 1]) < 0) child++;
+                if (compare(row, heap[child]) >= 0) break;
+                heap[i] = heap[child];
+                i = child;
+            }
+            heap[i] = row;
+        }
+    }
+    return heap;
+}
+
+/** Rerank the shortlist by ordered term pairs, rewarding phrases once per pair. */
+function boostPhrases(rows, documents, words) {
+    const pairs = new Set();
+    for (let i = 1; i < words.length; i++) {
+        const a = words[i - 1], b = words[i];
+        if (a !== b && !STOP_WORDS.has(a) && !STOP_WORDS.has(b)) pairs.add(a + ' ' + b);
+    }
+    if (!pairs.size) return;
+    const target = Math.min(3, pairs.size, new Set(words).size - 1);
+    for (const row of rows) {
+        const tokens = tokenizeSimple(documents[row.id].text);
+        const found = new Set();
+        for (let i = 1; i < tokens.length; i++) {
+            const pair = tokens[i - 1] + ' ' + tokens[i];
+            if (pairs.has(pair)) found.add(pair);
+        }
+        row.score *= 1 + 0.35 * Math.min(1, found.size / target);
+    }
+}
+
+/** Generate lexical candidates independently of the dense ANN shortlist. */
 export function searchLexicalIndex(collectionId, query, topK, options = {}) {
-    const index = loadLexicalIndex(collectionId);
-    const queryTerms = [...new Set(tokenizeSimple(query || ''))];
-    if (!queryTerms.length || !index.documentCount) return [];
-    const k1 = options.k1 ?? 1.5;
-    const b = options.b ?? 0.75;
-    const lengths = Object.values(index.documentLengths);
-    const averageLength = lengths.reduce((sum, length) => sum + length, 0) / index.documentCount || 1;
+    const limit = Math.floor(Number(topK));
+    if (!(limit > 0)) return [];
+    const index = options.index ?? loadLexicalIndex(collectionId);
+    if (!index.documentCount) return [];
+    const words = tokenizeSimple(query);
+    const queryTerms = [...new Set(words)];
+    const k1 = Number(options.k1 ?? 1.5);
+    const b = Number(options.b ?? 0.75);
+    const averageLength = index.totalLength / index.documentCount || 1;
     const scores = new Map();
+    const hasContent = queryTerms.some(term => !STOP_WORDS.has(term));
     for (const term of queryTerms) {
         const posting = index.postings[term];
         if (!posting) continue;
         const df = index.documentFrequencies[term];
-        const idf = Math.log(1 + (index.documentCount - df + 0.5) / (df + 0.5));
-        for (const [id, frequency] of Object.entries(posting)) {
+        if (hasContent && STOP_WORDS.has(term) && df > index.documentCount * 0.1) continue;
+        const idf = Math.log1p((index.documentCount - df + 0.5) / (df + 0.5));
+        for (const id in posting) {
+            const frequency = posting[id];
             const length = index.documentLengths[id];
-            const score = idf * (frequency * (k1 + 1)) / (frequency + k1 * (1 - b + b * length / averageLength));
+            const score = idf * frequency * (k1 + 1) / (frequency + k1 * (1 - b + b * length / averageLength));
             scores.set(id, (scores.get(id) || 0) + score);
         }
     }
-    return [...scores.entries()]
-        .map(([id, bm25Score]) => ({ ...index.documents[id], metadata: index.documents[id], bm25Score }))
-        .sort((a, b) => b.bm25Score - a.bm25Score || String(a.hash).localeCompare(String(b.hash)))
-        .slice(0, Math.max(0, topK));
+    const candidates = shortlist(scores, Math.max(limit, Math.min(limit * 4, 100)));
+    if (candidates.length && words.length > 1) boostPhrases(candidates, index.documents, words);
+    return candidates.sort(compare).slice(0, limit).map(({ id, score }) => {
+        const metadata = { ...index.documents[id] };
+        return { ...metadata, metadata, bm25Score: score };
+    });
 }

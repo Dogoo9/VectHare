@@ -6,13 +6,14 @@
  * Keeps index.js clean and lean
  *
  * @author Coneja Chibi
- * @version 2.2.0-alpha
+ * @version 2.3.0-alpha
  * ============================================================================
  */
 
 import { saveSettingsDebounced, getCurrentChatId } from '../../../../../script.js';
 import { openThirdPartyExtensionMenu } from '../../../../extensions.js';
 import { writeSecret, SECRET_KEYS, secret_state, readSecretState } from '../../../../secrets.js';
+import { bindModal, bindTabs } from './navigation.js';
 import { openDatabaseBrowser } from './database-browser.js';
 import { openContentVectorizer } from './content-vectorizer.js';
 import { openSearchDebugModal } from './search-debug.js';
@@ -20,7 +21,7 @@ import { openTextCleaningManager } from './text-cleaning-manager.js';
 import { resetBackendHealth } from '../backends/backend-manager.js';
 import { initializeHealthDashboard } from './health-dashboard.js';
 import { getChatCollectionId } from '../core/chat-vectorization.js';
-import { doesChatHaveVectors } from '../core/collection-loader.js';
+import { chatSyncTarget, doesChatHaveVectors, rememberChatSyncTarget } from '../core/collection-loader.js';
 import { getChunkingStrategies } from '../core/content-types.js';
 import { bindAlternativeEndpointControls } from './endpoint-presets.js';
 import { configureLogger, logger } from '../utils/logger.js';
@@ -49,8 +50,8 @@ export function renderSettings(containerId, settings, callbacks) {
     // Bind all events
     bindSettingsEvents(settings, callbacks);
 
-    // Initialize collapsible cards
-    initializeCollapsibleCards();
+    bindTabs(document.querySelector('#vecthare_settings .vecthare-settings-tabs'));
+    initializeOverview();
 
     // Initialize modal
     initializeDiagnosticsModal();
@@ -61,23 +62,19 @@ export function renderSettings(containerId, settings, callbacks) {
     logger.debug('VectHare UI: Settings rendered');
 }
 
-/**
- * Initializes collapsible functionality
- */
-function initializeCollapsibleCards() {
-    $('.vecthare-collapsible-header').on('click', function() {
-        const content = $(this).next('.vecthare-collapsible-content');
-        const icon = $(this).find('.vecthare-collapsible-icon');
-
-        content.slideToggle(200);
-        icon.toggleClass('rotated');
-    });
+function initializeOverview() {
+    const refresh = () => {
+        $('#vecthare_overview_source').text($('#vecthare_source option:selected').text());
+        $('#vecthare_overview_backend').text($('#vecthare_vector_backend option:selected').text());
+        $('#vecthare_overview_depth').text($('#vecthare_query_depth_value').text());
+        $('#vecthare_overview_limit').text($('#vecthare_topk_value').text());
+        $('#vecthare_overview_threshold').text($('#vecthare_threshold_value').text());
+    };
+    $('#vecthare_source, #vecthare_vector_backend').on('change', refresh);
+    $('#vecthare_query_depth, #vecthare_topk, #vecthare_score_threshold').on('input', refresh);
+    refresh();
 }
 
-/**
- * Updates the WebLLM status display based on availability
- * @returns {boolean} True if WebLLM is available
- */
 /**
  * Refreshes the auto-sync checkbox state from current chat's collection
  * Call this when chat changes to keep UI in sync
@@ -91,8 +88,15 @@ export function refreshAutoSyncCheckbox(settings) {
     }
     // Dynamically import to avoid circular dependency
     import('../core/collection-metadata.js').then(({ isCollectionAutoSyncEnabled }) => {
-        const isEnabled = isCollectionAutoSyncEnabled(collectionId);
-        $('#vecthare_autosync_enabled').prop('checked', isEnabled);
+        if (collectionId !== getChatCollectionId()) return;
+        try {
+            const isEnabled = isCollectionAutoSyncEnabled(chatSyncTarget(collectionId));
+            $('#vecthare_autosync_enabled').prop('checked', isEnabled);
+        } catch (error) {
+            // A bare name shared by multiple providers must be disambiguated first.
+            $('#vecthare_autosync_enabled').prop('checked', false);
+            logger.debug('VectHare: Choose a chat collection before syncing', error.message);
+        }
     });
 }
 
@@ -126,188 +130,62 @@ function toggleProviderSettings(selectedProvider, settings) {
  * Shows a confirmation modal when enabling auto-sync on a chat with existing vectors
  * If multiple collections match, lets user pick which one to use
  * @param {Array} allMatches - Array of matching collections [{collectionId, registryKey, chunkCount, source, backend}]
- * @param {object} settings - VectHare settings for purge operations
  * @returns {Promise<{action: string, selectedCollection?: object}>} User's choice
  */
-async function showAutoSyncConfirmModal(allMatches, settings) {
-    // Import unified delete function for ghost cleanup
-    const { deleteCollection } = await import('../core/collection-loader.js');
-
-    return new Promise((resolve) => {
-        const hasMultiple = allMatches.length > 1;
-        const hasGhosts = allMatches.some(m => m.chunkCount === 0);
-
-        // Build collection list HTML
-        const collectionListHtml = allMatches.map((match, index) => {
-            const displayId = match.collectionId.length > 35
-                ? match.collectionId.substring(0, 18) + '...' + match.collectionId.substring(match.collectionId.length - 12)
-                : match.collectionId;
-            const isGhost = match.chunkCount === 0;
-            const isRecommended = index === 0 && !isGhost;
-
-            return `
-                <div class="vecthare-collection-option ${isGhost ? 'ghost' : ''}" data-index="${index}" style="
-                    background: var(--SmartThemeBlurTintColor);
-                    padding: 12px;
-                    border-radius: 8px;
-                    margin-bottom: 10px;
-                    cursor: pointer;
-                    border: 2px solid ${isRecommended ? 'var(--SmartThemeQuoteColor)' : 'transparent'};
-                    opacity: ${isGhost ? '0.6' : '1'};
-                    position: relative;
-                ">
-                    ${isRecommended ? '<span style="position: absolute; top: -8px; right: 10px; background: var(--SmartThemeQuoteColor); color: var(--SmartThemeBodyColor); font-size: 0.7em; padding: 2px 6px; border-radius: 4px;">RECOMMENDED</span>' : ''}
-                    ${isGhost ? '<span style="position: absolute; top: -8px; right: 10px; background: var(--SmartThemeFontColorOverrideWarning, #f0ad4e); color: #000; font-size: 0.7em; padding: 2px 6px; border-radius: 4px;">GHOST</span>' : ''}
-                    <div style="display: flex; justify-content: space-between; align-items: start;">
-                        <div style="flex: 1; min-width: 0;">
-                            <div style="font-family: monospace; word-break: break-all; font-size: 0.85em; margin-bottom: 6px;">
-                                ${displayId}
-                            </div>
-                            <div style="font-size: 0.8em; color: var(--SmartThemeQuoteColor);">
-                                <i class="fa-solid fa-cube"></i> <strong>${match.chunkCount}</strong> chunks
-                                ${match.source ? `<span style="margin-left: 10px;"><i class="fa-solid fa-database"></i> ${match.source}</span>` : ''}
-                            </div>
-                        </div>
-                        ${isGhost ? `
-                            <button class="menu_button menu_button_icon vecthare-delete-ghost" data-index="${index}" style="margin-left: 10px; color: var(--SmartThemeFontColorOverrideWarning, #f0ad4e);" title="Delete this ghost collection">
-                                <i class="fa-solid fa-trash"></i>
-                            </button>
-                        ` : ''}
-                    </div>
-                </div>
-            `;
-        }).join('');
-
-        const modalHtml = `
-            <div id="vecthare_autosync_confirm_modal" class="vecthare-modal" style="display: flex;">
-                <div class="vecthare-modal-content" style="max-width: 500px;">
-                    <div class="vecthare-modal-header">
-                        <h3><i class="fa-solid fa-link"></i> ${hasMultiple ? 'Multiple Collections Found' : 'Existing Collection Found'}</h3>
-                        <button class="vecthare-modal-close" data-action="cancel">
-                            <i class="fa-solid fa-times"></i>
-                        </button>
-                    </div>
-                    <div class="vecthare-modal-body" style="padding: 20px;">
-                        <p style="margin-bottom: 15px;">
-                            ${hasMultiple
-                                ? `Found <strong>${allMatches.length}</strong> collections matching this chat.${hasGhosts ? ' <span style="color: var(--SmartThemeFontColorOverrideWarning, #f0ad4e);">Ghost collections (0 chunks) can be deleted.</span>' : ''}`
-                                : 'This chat already has a vectorized collection:'}
-                        </p>
-                        <div style="max-height: 300px; overflow-y: auto; margin-bottom: 15px;">
-                            ${collectionListHtml}
-                        </div>
-                        <p style="margin-bottom: 10px; font-size: 0.9em; color: var(--SmartThemeQuoteColor);">
-                            ${hasMultiple ? 'Click a collection to select it, then choose an action.' : 'What would you like to do?'}
-                        </p>
-                    </div>
-                    <div class="vecthare-modal-footer" style="display: flex; gap: 10px; padding: 15px 20px; border-top: 1px solid var(--SmartThemeBorderColor);">
-                        <button class="menu_button" data-action="reconnect" style="flex: 1;">
-                            <i class="fa-solid fa-plug"></i> Connect
-                        </button>
-                        <button class="menu_button" data-action="revectorize" style="flex: 1;">
-                            <i class="fa-solid fa-rotate"></i> Re-vectorize
-                        </button>
-                        <button class="menu_button menu_button_icon" data-action="cancel">
-                            <i class="fa-solid fa-times"></i>
-                        </button>
-                    </div>
-                </div>
+async function showAutoSyncConfirmModal(allMatches) {
+    const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+    const modal = document.createElement('div');
+    modal.id = 'vecthare_autosync_confirm_modal';
+    modal.className = 'vecthare-modal';
+    modal.style.display = 'flex';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'vecthare_autosync_heading');
+    modal.innerHTML = `
+        <div class="vecthare-modal-content" style="max-width:min(500px,95vw)">
+            <div class="vecthare-modal-header">
+                <h3 id="vecthare_autosync_heading" data-i18n="Choose a chat collection">Choose a chat collection</h3>
+                <button type="button" class="vecthare-modal-close" data-action="cancel" data-vecthare-close aria-label="Close" data-i18n="[aria-label]Close"><i class="fa-solid fa-times"></i></button>
             </div>
-        `;
-
-        const $modal = $(modalHtml);
-        $('body').append($modal);
-
-        // Track selected collection (default to first/best)
-        let selectedIndex = 0;
-        $modal.find('.vecthare-collection-option').first().css('border-color', 'var(--SmartThemeQuoteColor)');
-
-        // Handle collection selection
-        $modal.find('.vecthare-collection-option').on('click', function(e) {
-            if ($(e.target).closest('.vecthare-delete-ghost').length) return; // Don't select when clicking delete
-
-            selectedIndex = parseInt($(this).data('index'));
-            $modal.find('.vecthare-collection-option').css('border-color', 'transparent');
-            $(this).css('border-color', 'var(--SmartThemeQuoteColor)');
-        });
-
-        // Handle ghost deletion - uses unified deleteCollection()
-        $modal.find('.vecthare-delete-ghost').on('click', async function(e) {
-            e.stopPropagation();
-            const index = parseInt($(this).data('index'));
-            const ghost = allMatches[index];
-
-            if (!confirm(`Delete ghost collection?\n\n${ghost.collectionId}\n\nThis will remove it from disk.`)) return;
-
-            try {
-                // Use unified delete function - handles vectors, registry, AND metadata
-                const deleteSettings = {
-                    ...settings,
-                    source: ghost.source || settings.source,
-                };
-                const result = await deleteCollection(ghost.collectionId, deleteSettings, ghost.registryKey);
-
-                // Remove from UI
-                allMatches.splice(index, 1);
-                $(this).closest('.vecthare-collection-option').fadeOut(200, function() {
-                    $(this).remove();
-                    // Re-index remaining items
-                    $modal.find('.vecthare-collection-option').each((i, el) => {
-                        $(el).attr('data-index', i);
-                        $(el).find('.vecthare-delete-ghost').attr('data-index', i);
-                    });
-                });
-
-                if (result.success) {
-                    toastr.success('Ghost collection deleted', 'VectHare');
-                } else {
-                    toastr.warning(`Partial deletion: ${result.errors.join(', ')}`, 'VectHare');
-                }
-
-                // If no collections left, close modal
-                if (allMatches.length === 0) {
-                    $modal.remove();
-                    resolve({ action: 'revectorize' });
-                } else if (selectedIndex >= allMatches.length) {
-                    selectedIndex = 0;
-                    $modal.find('.vecthare-collection-option').first().css('border-color', 'var(--SmartThemeQuoteColor)');
-                }
-            } catch (error) {
-                console.error('VectHare: Failed to delete ghost', error);
-                toastr.error('Failed to delete ghost collection', 'VectHare');
-            }
-        });
-
-        // Handle action buttons
-        $modal.find('[data-action]').on('click', function() {
-            const action = $(this).data('action');
-            $modal.remove();
-            resolve({
-                action,
-                selectedCollection: action === 'reconnect' ? allMatches[selectedIndex] : null
-            });
-        });
-
-        // Stop mousedown propagation (ST closes drawers on mousedown/touchstart)
-        $modal.on('mousedown touchstart', function(e) {
-            e.stopPropagation();
-        });
-
-        // Close on background click
-        $modal.on('click', function(e) {
-            if (e.target === this) {
-                $modal.remove();
-                resolve({ action: 'cancel' });
-            }
-        });
-
-        // Handle escape key
-        $(document).one('keydown.autosync_modal', function(e) {
-            if (e.key === 'Escape') {
-                $modal.remove();
-                resolve({ action: 'cancel' });
-            }
-        });
+            <div class="vecthare-modal-body"></div>
+            <div class="vecthare-modal-footer" style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="menu_button" data-action="reconnect" data-i18n="Connect">Connect</button>
+                <button type="button" class="menu_button" data-action="revectorize" data-i18n="Re-vectorize">Re-vectorize</button>
+                <button type="button" class="menu_button" data-action="cancel" data-i18n="Cancel">Cancel</button>
+            </div>
+        </div>`;
+    const body = modal.querySelector('.vecthare-modal-body');
+    allMatches.forEach((match, index) => {
+        const label = document.createElement('label');
+        label.style.cssText = 'display:flex;align-items:center;gap:12px;padding:12px;min-height:48px;overflow-wrap:anywhere';
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'vecthare_sync_target';
+        radio.value = String(index);
+        radio.checked = index === 0;
+        const count = match.chunkCount == null ? t`Count unavailable` : t`${match.chunkCount} chunks`;
+        const details = [match.backend, match.source, match.model, count].filter(Boolean).join(' · ');
+        const text = document.createElement('span');
+        text.append(match.collectionId, document.createElement('br'), details);
+        label.append(radio, text);
+        body.append(label);
+    });
+    document.body.append(modal);
+    globalThis.SillyTavern?.getContext?.().applyLocale?.(modal);
+    return new Promise(resolve => {
+        const finish = (action = 'cancel') => {
+            const index = Number(body.querySelector('input:checked')?.value);
+            modal.remove();
+            releaseFocus();
+            resolve({ action, selectedCollection: action === 'reconnect' ? allMatches[index] : null });
+        };
+        const releaseFocus = bindModal(modal, () => finish());
+        $(modal).on('mousedown touchstart', event => event.stopPropagation());
+        modal.onclick = event => {
+            const button = event.target.closest('[data-action]');
+            if (button) finish(button.dataset.action);
+            else if (event.target === modal) finish();
+        };
     });
 }
 
@@ -339,57 +217,73 @@ function bindSettingsEvents(settings, callbacks) {
                 return;
             }
 
-            // Import the metadata functions
-            const { setCollectionAutoSync } = await import('../core/collection-metadata.js');
+            $checkbox.prop('disabled', true);
+            try {
+                // Import the metadata functions
+                const { setCollectionAutoSync } = await import('../core/collection-metadata.js');
 
-            // If enabling, check if we need to set up the collection first
-            if (enabling) {
-                // SINGLE SOURCE OF TRUTH: Use doesChatHaveVectors which runs discovery
-                const { hasVectors, allMatches } = await doesChatHaveVectors(settings);
+                // If enabling, check if we need to set up the collection first
+                if (enabling) {
+                    // SINGLE SOURCE OF TRUTH: Use doesChatHaveVectors which runs discovery
+                    const { hasVectors, allMatches } = await doesChatHaveVectors(settings);
 
-                if (!hasVectors) {
-                    // Preserve the user's choice while they create the initial
-                    // index. Previously this branch reset the checkbox and
-                    // never enabled auto-sync after opening the vectorizer, so
-                    // future chat messages were silently left out.
-                    setCollectionAutoSync(collectionId, true);
-                    $checkbox.prop('checked', true);
-                    toastr.info('Set up the initial chat index. Auto-sync will keep it updated afterward.');
-                    openContentVectorizer('chat');
-                    return;
+                    if (collectionId !== getChatCollectionId()) return;
+                    if (!hasVectors) {
+                        // Preserve the user's choice while they create the initial
+                        // index. Previously this branch reset the checkbox and
+                        // never enabled auto-sync after opening the vectorizer, so
+                        // future chat messages were silently left out.
+                        setCollectionAutoSync(collectionId, true);
+                        $checkbox.prop('checked', true);
+                        const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+                        toastr.info(t`Set up the initial chat index. Auto-sync will keep it updated afterward.`);
+                        openContentVectorizer('chat');
+                        return;
+                    }
+
+                    // Found existing vectors - show confirmation modal with all matches
+                    const result = await showAutoSyncConfirmModal(allMatches);
+
+                    if (collectionId !== getChatCollectionId()) return;
+                    if (result.action === 'cancel') {
+                        // User cancelled - don't enable
+                        $checkbox.prop('checked', false);
+                        return;
+                    }
+
+                    if (result.action === 'reconnect' && result.selectedCollection) {
+                        // Connect to selected collection
+                        rememberChatSyncTarget(collectionId, result.selectedCollection);
+                        callbacks.onSyncTargetChanged?.();
+                        const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+                        toastr.success(t`Auto-sync connected to the selected collection.`, 'VectHare');
+                        return;
+                    } else if (result.action === 'revectorize') {
+                        // User wants to start fresh - open vectorizer
+                        $checkbox.prop('checked', false);
+                        openContentVectorizer('chat');
+                        return;
+                    }
                 }
 
-                // Found existing vectors - show confirmation modal with all matches
-                const result = await showAutoSyncConfirmModal(allMatches, settings);
+                // Save to per-collection metadata instead of global setting
+                setCollectionAutoSync(chatSyncTarget(collectionId), enabling);
+                callbacks.onSyncTargetChanged?.();
 
-                if (result.action === 'cancel') {
-                    // User cancelled - don't enable
-                    $checkbox.prop('checked', false);
-                    return;
+                if (!enabling) {
+                    toastr.info('Auto-sync disabled for this chat');
+                } else {
+                    toastr.success('Auto-sync enabled for this chat');
                 }
-
-                if (result.action === 'reconnect' && result.selectedCollection) {
-                    // Connect to selected collection
-                    const selected = result.selectedCollection;
-                    toastr.success(`Connected to collection with ${selected.chunkCount} chunks`, 'Auto-Sync Enabled');
-                    logger.debug(`VectHare: Auto-sync enabled - connected to ${selected.collectionId} (${selected.chunkCount} chunks)`);
-                } else if (result.action === 'revectorize') {
-                    // User wants to start fresh - open vectorizer
-                    $checkbox.prop('checked', false);
-                    openContentVectorizer('chat');
-                    return;
-                }
+                logger.debug(`VectHare: Chat auto-sync for ${collectionId}: ${enabling ? 'enabled' : 'disabled'}`);
+            } catch (error) {
+                console.error('VectHare auto-sync update failed', error);
+                const t = globalThis.SillyTavern?.getContext?.().t ?? String.raw;
+                toastr.error(t`Could not update auto-sync.`, 'VectHare');
+            } finally {
+                $checkbox.prop('disabled', false);
+                refreshAutoSyncCheckbox(settings);
             }
-
-            // Save to per-collection metadata instead of global setting
-            setCollectionAutoSync(collectionId, enabling);
-
-            if (!enabling) {
-                toastr.info('Auto-sync disabled for this chat');
-            } else {
-                toastr.success('Auto-sync enabled for this chat');
-            }
-            logger.debug(`VectHare: Chat auto-sync for ${collectionId}: ${enabling ? 'enabled' : 'disabled'}`);
         });
 
         // Collection lock handled inside Database Browser per-collection settings
@@ -465,9 +359,9 @@ function bindSettingsEvents(settings, callbacks) {
     $('#vecthare_qdrant_use_cloud')
         .prop('checked', settings.qdrant_use_cloud || false)
         .on('change', async function() {
-            settings.qdrant_use_cloud = $(this).prop('checked');
-            applySettingsSnapshot(settings);
-            saveSettingsDebounced();
+            const useCloud = $(this).prop('checked');
+            const changed = !!settings.qdrant_use_cloud !== useCloud;
+            settings.qdrant_use_cloud = useCloud;
 
             // Toggle between local and cloud settings
             if (settings.qdrant_use_cloud) {
@@ -478,6 +372,9 @@ function bindSettingsEvents(settings, callbacks) {
                 $('#vecthare_qdrant_cloud_settings').hide();
             }
 
+            if (!changed) return;
+            applySettingsSnapshot(settings);
+            saveSettingsDebounced();
             // Reset backend health to force re-initialization with new config
             logger.debug('VectHare: Qdrant mode changed, forcing re-initialization...');
             resetBackendHealth('qdrant');
@@ -486,12 +383,14 @@ function bindSettingsEvents(settings, callbacks) {
             if (settings.vector_backend === 'qdrant') {
                 try {
                     const { initializeBackend } = await import('../backends/backend-manager.js');
-                    await initializeBackend('qdrant', settings, false);
+                    await initializeBackend('qdrant', settings);
+                    if (settings.qdrant_use_cloud !== useCloud) return;
                     toastr.success(
                         `Qdrant re-initialized in ${settings.qdrant_use_cloud ? 'cloud' : 'local'} mode`,
                         'VectHare'
                     );
                 } catch (e) {
+                    if (settings.qdrant_use_cloud !== useCloud) return;
                     console.error('VectHare: Failed to reinitialize Qdrant:', e);
                     toastr.warning('Failed to reinitialize Qdrant: ' + e.message, 'VectHare');
                 }
@@ -725,6 +624,7 @@ function bindSettingsEvents(settings, callbacks) {
             .prop('checked', settings[key] ?? fallback)
             .on('change', function() {
                 settings[key] = $(this).prop('checked');
+                if (key === 'chat_recall_enabled') callbacks.onRecallChanged?.(settings[key]);
                 applySettingsSnapshot(settings);
                 saveSettingsDebounced();
             });

@@ -614,39 +614,16 @@
 }
 
 /* Inline editable text */
-.vecthare-detail-text[contenteditable="true"] {
+.vecthare-detail-text[contenteditable] {
     outline: none;
     cursor: text;
 }
 
-.vecthare-detail-text[contenteditable="true"]:focus {
+.vecthare-detail-text[contenteditable]:focus {
     background: color-mix(in srgb, var(--vecthare-primary) 5%, transparent);
     border-radius: 6px;
     padding: 8px;
     margin: -8px;
-}
-
-.vecthare-detail-save-btn {
-    padding: 8px 16px;
-    background: var(--vecthare-primary);
-    border: 1px solid var(--vecthare-primary);
-    border-radius: 6px;
-    color: white;
-    font-size: 0.85em;
-    cursor: pointer;
-    transition: all 0.15s;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-}
-
-.vecthare-detail-save-btn:hover {
-    background: var(--vecthare-primary-bright);
-}
-
-.vecthare-detail-save-btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
 }
 
 .vecthare-hidden {

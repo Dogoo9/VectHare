@@ -3,7 +3,7 @@
  * Tests keyword extraction, weighting, and boosting functionality
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 // Mock the SillyTavern substituteParams function
 vi.mock('../../../../../script.js', () => ({
@@ -902,5 +902,25 @@ describe('Adaptive keyword boost confidence', () => {
         const strong = applyKeywordBoost(results, 'dragon fire castle')[0];
         expect(strong.keywordBoostConfidence).toBeGreaterThanOrEqual(weak.keywordBoostConfidence);
         expect(strong.keywordOverlapRatio).toBeGreaterThanOrEqual(weak.keywordOverlapRatio);
+    });
+});
+
+describe('Unicode keywords and names', () => {
+    it('preserves names and normalizes custom stopwords', () => {
+        const text = 'With Élodie and Дмитрий beyond the river.';
+        expect(extractChatKeywords(text).map(item => item.text)).toEqual(expect.arrayContaining(['élodie', 'дмитрий']));
+        const options = { settings: { custom_stopwords: 'E\u0301LODIE' } };
+        for (const extract of [extractTextKeywords, extractChatKeywords, extractBM25Keywords]) {
+            const keywords = extract(text, options).map(item => item.text);
+            expect(keywords).toContain('дмитрий');
+            expect(keywords).not.toContain('élodie');
+        }
+    });
+
+    it('uses words in unspaced script and avoids matching names inside longer names', () => {
+        expect(extractBM25Keywords('東京に着いた。').map(item => item.text)).toContain('東京');
+        const result = applyKeywordBoost([{ score: 0.4, keywords: ['東京', '東京', 'ann', { text: 'gate', enabled: false }] }],
+            'Joanne reached the gate. 東京に着いた。');
+        expect(result[0].matchedKeywords).toEqual(['東京']);
     });
 });

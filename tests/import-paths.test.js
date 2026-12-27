@@ -14,6 +14,7 @@ const ROOT = path.resolve(__dirname, '..');
 const INSTALL = '/public/scripts/extensions/third-party/VectHare';
 const ST_MODULES = new Set([
     '/public/script.js',
+    '/public/scripts/user.js',
     '/public/scripts/extensions.js',
     '/public/scripts/utils.js',
     '/public/scripts/constants.js',

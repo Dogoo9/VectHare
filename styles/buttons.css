@@ -116,35 +116,6 @@
     color: var(--vecthare-secondary);
 }
 
-/* Featured action button - larger and more prominent */
-.vecthare-action-featured {
-    grid-column: span 2;
-    padding: 22px 28px;
-    font-size: 1.1em;
-    background: linear-gradient(135deg,
-        color-mix(in srgb, var(--vecthare-primary) 35%, var(--SmartThemeBlurTintColor)) 0%,
-        color-mix(in srgb, var(--vecthare-primary) 20%, var(--SmartThemeBlurTintColor)) 100%);
-    border: 2px solid color-mix(in srgb, var(--vecthare-primary) 60%, transparent);
-    box-shadow:
-        0 4px 16px color-mix(in srgb, var(--vecthare-primary) 25%, transparent),
-        inset 0 1px 0 color-mix(in srgb, white 10%, transparent);
-}
-
-.vecthare-action-featured:hover {
-    background: linear-gradient(135deg,
-        color-mix(in srgb, var(--vecthare-primary) 45%, var(--SmartThemeBlurTintColor)) 0%,
-        color-mix(in srgb, var(--vecthare-primary) 30%, var(--SmartThemeBlurTintColor)) 100%);
-    border-color: var(--vecthare-primary);
-    box-shadow:
-        0 8px 28px color-mix(in srgb, var(--vecthare-primary) 35%, transparent),
-        inset 0 1px 0 color-mix(in srgb, white 15%, transparent);
-}
-
-.vecthare-action-featured i {
-    font-size: 1.3em;
-    color: var(--vecthare-primary-bright);
-}
-
 /* Danger outline button - less prominent destructive action */
 .vecthare-btn-danger-outline {
     background: transparent;

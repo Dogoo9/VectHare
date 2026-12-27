@@ -17,3 +17,15 @@ it.each(['incomplete', 'duplicate', 'changed'])('rejects %s enumeration instead 
     }) };
     await expect(getStorageHashes('old', {})).rejects.toThrow();
 });
+
+it('paginates with the backend cursor and keeps metadata aligned with its hashes', async () => {
+    state.backend = { listChunks: vi.fn(async (_id, _settings, { cursor, hashesOnly }) => {
+        expect(hashesOnly).toBe(false);
+        return cursor === 'next'
+            ? { total: 2, items: [{ hash: 9, text: 'second' }] }
+            : { total: 2, items: [{ metadata: { hash: '3', text: 'first' } }], nextCursor: 'next' };
+    }) };
+    const { hashes, metadata } = await getStorageHashes('old', {}, true);
+    expect(hashes).toEqual(['3', 9]);
+    expect(metadata.map(row => [row.hash, row.text])).toEqual([['3', 'first'], [9, 'second']]);
+});

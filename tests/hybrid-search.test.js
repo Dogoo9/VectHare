@@ -10,44 +10,12 @@ vi.mock('../backends/backend-manager.js', () => ({
     getBackend: vi.fn(),
 }));
 
-// Mock the bm25-scorer - provide a working implementation
-vi.mock('../core/bm25-scorer.js', () => ({
-    tokenize: vi.fn((text) => text.toLowerCase().replace(/[^\w\s]/g, ' ').split(/\s+/).filter(t => t.length > 0)),
-    tokenizeSimple: vi.fn((text) => text.toLowerCase().replace(/[^\w\s]/g, ' ').split(/\s+/).filter(t => t.length > 0)),
-    createBM25Scorer: vi.fn((documents, options) => {
-        // Simple mock BM25 scorer that scores based on query term overlap
-        const docs = documents.map(d => {
-            const text = (d.text || '').toLowerCase();
-            const title = (d.title || '').toLowerCase();
-            const tags = (d.tags || []).map(t => t.toLowerCase());
-            return { text, title, tags, allText: `${text} ${title} ${tags.join(' ')}` };
-        });
-
-        return {
-            totalDocs: docs.length,
-            scoreDocument: (queryTerms, docIdx) => {
-                if (docIdx < 0 || docIdx >= docs.length) return 0;
-                const doc = docs[docIdx];
-                let score = 0;
-                for (const term of queryTerms) {
-                    if (doc.allText.includes(term)) {
-                        score += 1.0;
-                        // Title boost
-                        if (doc.title.includes(term)) score += 2.0;
-                        // Tag boost
-                        if (doc.tags.some(t => t.includes(term))) score += 1.5;
-                    }
-                }
-                return score;
-            }
-        };
-    }),
-}));
-
 import { getBackend } from '../backends/backend-manager.js';
 import {
     DEFAULT_RRF_K,
     hybridSearch,
+    hybridCandidateLimit,
+    usesNativeHybrid,
     reciprocalRankFusion,
     weightedCombination,
     heuristicWeightedFusion,
@@ -588,6 +556,7 @@ describe('hybridSearch', () => {
         const results = await hybridSearch('test-collection', 'dragon', 10, settings);
 
         expect(mockBackend.hybridQuery).not.toHaveBeenCalled();
+        expect(results.hashes).toEqual([1, 2]);
         expect(mockBackend.queryCollection).toHaveBeenCalled();
     });
 
@@ -605,6 +574,7 @@ describe('hybridSearch', () => {
         const results = await hybridSearch('test-collection', 'dragon', 10, settings);
 
         expect(mockBackend.hybridQuery).not.toHaveBeenCalled();
+        expect(results.hashes).toEqual([1, 2]);
         expect(mockBackend.queryCollection).toHaveBeenCalled();
     });
 
@@ -1037,4 +1007,75 @@ describe('Integration: RRF vs Weighted Comparison', () => {
         expect(rrfResults[0].result.hash).toBe(1);
         expect(weightedResults[0].hash).toBe(1);
     });
+});
+
+describe('runtime fusion and batching', () => {
+    afterEach(() => purgeAllLexicalIndexes());
+
+    it('gives each hash only one vote per list, independent of wire type', () => {
+        const dense = [{ hash: 0, score: 0.9 }, { hash: '0', score: 0.1 }, { hash: 8, score: 0.8 }];
+        const lexical = [{ hash: '0', bm25Score: 4 }, { hash: 0, bm25Score: 4 }];
+        const rows = reciprocalRankFusion([dense, lexical]);
+        expect(rows).toHaveLength(2);
+        expect(rows[0].rrfScore).toBeCloseTo(2 / 61);
+        expect(rows[0].ranks).toEqual({ vector: 1, text: 1 });
+        expect(rows[1].ranks.vector).toBe(2);
+        expect(weightedCombination(dense, lexical)[0].combinedScore).toBeCloseTo((0.9 + 4 / 7) / 2);
+        expect(heuristicWeightedFusion([dense, lexical])).toHaveLength(2);
+    });
+
+    it('uses precomputed results without another backend call and leaves absent lexical ranks empty', async () => {
+        getBackend.mockClear();
+        const denseResults = { hashes: [7, 8], metadata: [
+            { text: 'Mara walked home.', score: 0.03 }, { text: 'Clouds drifted by.', score: 0.95 },
+        ] };
+        const r = await hybridSearch('batch', 'Mara', 2, { hybrid_fusion_method: 'rrf' }, { denseResults });
+        expect(getBackend).not.toHaveBeenCalled();
+        expect(r.hashes).toEqual([7, 8]);
+        expect(r.metadata[0].score).toBeCloseTo(1);
+        expect(r.metadata[0].explain.rawRrfScore).toBeCloseTo(2 / 61);
+        expect(r.metadata[1].textRank).toBeUndefined();
+        expect(r.metadata[1].textScore).toBe(0);
+        expect(r.metadata[1].score).toBeCloseTo(61 / 124);
+    });
+
+    it('routes native hybrid only for supported methods without a precomputed query vector', () => {
+        const backend = { supportsHybridSearch: () => true };
+        const settings = { hybrid_fusion_method: 'rrf' };
+        expect(usesNativeHybrid(backend, settings)).toBe(true);
+        expect(usesNativeHybrid(backend, settings, [0.5])).toBe(false);
+        expect(usesNativeHybrid(backend, {})).toBe(false);
+        expect(hybridCandidateLimit(7)).toBe(21);
+        expect(hybridCandidateLimit(120)).toBe(120);
+    });
+
+    it('never borrows unscoped lexical records for a different backend or model', async () => {
+        indexLexicalItems('conflict', [{ hash: 1, text: 'secret' }]);
+        const denseResults = { hashes: [], metadata: [] };
+        const r = await hybridSearch('conflict', 'secret', 5, { vector_backend: 'qdrant' }, { denseResults });
+        expect(r.hashes).toEqual([]);
+        const failed = { ...denseResults, error: 'server unavailable' };
+        await expect(hybridSearch('conflict', 'secret', 5, { model: 'another' }, { denseResults: failed })).rejects.toThrow('server unavailable');
+    });
+
+    it('does not convert cancellation into lexical-only success', async () => {
+        const controller = new AbortController();
+        controller.abort();
+        indexLexicalItems('abort', [{ hash: 1, text: 'secret' }]);
+        await expect(hybridSearch('abort', 'secret', 5, { embedding_signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    });
+});
+
+it.each(['heuristic_weighted', 'rrf', 'weighted'])('preserves native rank-only hits and their verified lower bound in %s fusion', async fusionMethod => {
+    const denseResults = {
+        hashes: [7, 1], metadata: ['wind', 'sea'].map(text => ({ text, scoreUnavailable: true, score: 0.7 })),
+    };
+    const options = { denseResults, fusionMethod };
+    const miss = await hybridSearch('native', 'unknown', 2, {}, options);
+    expect(miss.hashes).toEqual([7, 1]);
+    expect(miss.metadata.map(row => row.score)).toEqual([0.7, 0.7]);
+    expect(miss.metadata.every(row => row.scoreUnavailable)).toBe(true);
+    const partial = await hybridSearch('native', 'sea', 2, {}, options);
+    expect(partial.hashes).toEqual([1, 7]);
+    expect(partial.metadata.every(row => row.score >= 0.7)).toBe(true);
 });

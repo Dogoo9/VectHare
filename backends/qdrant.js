@@ -19,7 +19,7 @@ import { logger } from '../utils/logger.js';
 
 const MULTITENANCY_COLLECTION = 'vecthare_multitenancy';
 export function qdrantTarget(collectionId, settings) {
-    const id = stripRegistryPrefix(collectionId);
+    const id = settings._collectionResolved ? collectionId : stripRegistryPrefix(collectionId);
     if (!settings.qdrant_multitenancy) return { collectionId: id };
     if (!id) throw new Error('A logical collection ID is required for shared Qdrant storage.');
     return { collectionId: MULTITENANCY_COLLECTION, filters: { sourceId: id } };
@@ -70,7 +70,7 @@ export class QdrantBackend extends SimilharityBackend {
             mapped.text = item.text || '';
         }
         if (settings.qdrant_multitenancy) {
-            mapped.metadata.content_type = this._stripRegistryPrefix(collectionId);
+            mapped.metadata.content_type = this._target(collectionId, settings).filters.sourceId;
         }
         return mapped;
     }

@@ -13,11 +13,13 @@ vi.mock('../../../../textgen-settings.js', () => ({
 vi.mock('../providers/local-embeddings.js', () => ({ embedLocal: mocks.embedLocal }));
 vi.mock('../backends/backend-manager.js', () => ({ getBackend: async () => mocks.backend,
     invalidateBackendHealth: vi.fn(), recordQuery: vi.fn(), recordInsert: vi.fn(), recordDelete: vi.fn(), recordError: vi.fn() }));
+import { StandardBackend } from '../backends/standard.js';
 import { extension_settings } from '../../../../extensions.js';
 import { textgenerationwebui_settings } from '../../../../textgen-settings.js';
 import { setCollectionMeta } from '../core/collection-metadata.js';
-import { getVectorsRequestBody, getSavedHashes, insertVectorItems, deleteVectorItems, updateChunkMetadata, updateChunkText, queryCollection, queryMultipleCollections, purgeVectorIndex } from '../core/core-vector-api.js';
+import { getSavedHashes, insertVectorItems, deleteVectorItems, updateChunkMetadata, updateChunkText, queryCollection, queryMultipleCollections, purgeVectorIndex } from '../core/core-vector-api.js';
 import { indexLexicalItems, purgeAllLexicalIndexes } from '../core/lexical-index.js';
+import { resolveCollectionSettings } from '../core/collection-runtime.js';
 import { collectionStorageKey } from '../core/collection-portability.js';
 import { profile, fingerprint, probes } from './embedding-fixtures.js';
 
@@ -49,10 +51,13 @@ describe('operations after per-collection reassignment', () => {
         expect(mocks.embedLocal.mock.calls[1][2].mode).toBe('document');
     });
     it('fixes full metadata hashes lookup using physical source/model/backend', async () => {
-        const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ success: true, items: [{ metadata: { hash: 7, text: 'key' } }] }) }));
+        const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ success: true, total: 1, items: [{ metadata: { hash: 7, text: 'key' } }] }) }));
         vi.stubGlobal('fetch', fetchMock);
+        mocks.backend.listChunks = StandardBackend.prototype.listChunks;
         expect((await getSavedHashes(key, globalSettings, true)).metadata[0].hash).toBe(7);
         expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ backend: 'vectra', source: 'koboldcpp', model: 'physical-model', collectionId: 'old' });
+        expect(fetchMock).toHaveBeenCalledOnce();
+        delete mocks.backend.listChunks;
         vi.unstubAllGlobals();
     });
     it('does not reuse a query vector across mixed embedding profiles', async () => {
@@ -149,4 +154,57 @@ it('client profiles use their own endpoint without requiring a global llama.cpp 
     await queryCollection('new', 'synthetic', 5, { source: 'llamacpp', local_embedding_profile: profile(), vector_backend: 'qdrant' });
     expect(mocks.embedLocal.mock.calls[0][1].endpoint).toBe('http://localhost:8080');
     expect(mocks.backend.queryCollection.mock.calls[0][4]).toEqual([0.5, 1]);
+});
+
+it('shares one dense batch and one query embedding for client-side hybrid fusion', async () => {
+    setCollectionMeta('standard:koboldcpp:second', {
+        storageLocator: { ...locator, collectionId: 'second' }, embeddingConnection: profile(),
+        embedding: { fingerprint: fingerprint(), probes, compatibility: 'compatible' },
+    });
+    const ids = [key, 'standard:koboldcpp:second'];
+    const result = await queryMultipleCollections(ids, 'key', 5, 0, { ...globalSettings, hybrid_search_enabled: true });
+    expect(mocks.embedLocal).toHaveBeenCalledOnce();
+    expect(mocks.backend.queryMultipleCollections).toHaveBeenCalledOnce();
+    expect(mocks.backend.queryMultipleCollections.mock.calls[0]).toMatchObject([['old', 'second'], 'key', 15, 0, expect.any(Object), [0.5, 1]]);
+    expect(mocks.backend.queryCollection).not.toHaveBeenCalled();
+    for (const id of ids) expect(result[id].hashes).toEqual([7]);
+});
+
+it('keeps successes when one embedding profile has an invalid endpoint', async () => {
+    const invalid = 'standard:llamacpp:unavailable';
+    const valid = 'standard:openrouter:port';
+    const result = await queryMultipleCollections([invalid, valid], 'synthetic', 4, 0,
+        { source: 'transformers', openrouter_model: 'synthetic-router' });
+    expect(result[invalid].error).toContain('Configure');
+    expect(result[valid].hashes).toEqual([7]);
+    expect(mocks.backend.queryMultipleCollections.mock.calls[0][4].collection_locator.model).toBe('synthetic-router');
+});
+
+it('batches local writes within the provider cap and respects a smaller configured batch', async () => {
+    const items = Array.from({ length: 35 }, (_, hash) => ({ text: 'row ' + hash, hash }));
+    await insertVectorItems('local', items, { source: 'transformers', insert_batch_size: 50 });
+    expect(mocks.backend.insertVectorItems.mock.calls.map(call => call[1].length)).toEqual([16, 16, 3]);
+    mocks.backend.insertVectorItems.mockClear();
+    await insertVectorItems('local', items.slice(0, 4), { source: 'transformers', insert_batch_size: 2 });
+    expect(mocks.backend.insertVectorItems.mock.calls.map(call => call[1].length)).toEqual([2, 2]);
+});
+
+it('rejects a text edit before calling a legacy server that would change the hash', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ features: ['filesystem-discovery'] })));
+    try {
+        await expect(updateChunkText('local', 8, 'edited', { source: 'transformers' })).rejects.toThrow('3.3');
+        expect(mocks.backend.updateChunkText).not.toHaveBeenCalled();
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
+it('keeps the same model-specific lexical key before and after registration', () => {
+    const settings = { vector_backend: 'standard', source: 'ollama', ollama_model: 'local-v1' };
+    const first = resolveCollectionSettings('port', settings);
+    extension_settings.vecthare.vecthare_collection_registry = ['standard:ollama:port'];
+    const registered = resolveCollectionSettings('port', settings);
+    expect(collectionStorageKey('port', first)).toBe(collectionStorageKey('port', registered));
+    expect(first.model).toBe('local-v1');
+    expect(resolveCollectionSettings('openrouter:port', { ...settings, openrouter_model: 'other' }).source).toBe('openrouter');
 });

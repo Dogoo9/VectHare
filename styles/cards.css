@@ -1,125 +1,173 @@
-/* ============================================================================
- * VECTHARE CARD SYSTEM
- * ============================================================================
- * Professional card components for settings panels
- *
- * @author Coneja Chibi
- * @version 2.2.0-alpha
- * ============================================================================ */
-
-.vecthare-card {
-    background: var(--SmartThemeBlurTintColor);
-    border: 1px solid color-mix(in srgb, var(--vecthare-primary) 15%, var(--SmartThemeBorderColor));
-    border-radius: 16px;
-    margin-bottom: 24px;
-    overflow: hidden;
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow:
-        0 2px 8px color-mix(in srgb, black 10%, transparent),
-        0 1px 2px color-mix(in srgb, black 15%, transparent);
-    position: relative;
+/* Settings are constrained by the host's extension drawer even on desktop. */
+#vecthare_settings {
+    --vh-ink: var(--SmartThemeBodyColor, #f5f6ff);
+    --vh-quiet: color-mix(in srgb, var(--vh-ink) 78%, transparent);
+    --vh-line: color-mix(in srgb, var(--vh-ink) 16%, transparent);
+    --vh-tint: color-mix(in srgb, var(--vh-ink) 5%, transparent);
+    --vh-accent: color-mix(in srgb, #a8a4ff 60%, var(--vh-ink));
+    color: var(--vh-ink);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
-
-.vecthare-card::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: linear-gradient(90deg,
-        transparent 0%,
-        color-mix(in srgb, var(--vecthare-primary) 40%, transparent) 50%,
-        transparent 100%);
-    opacity: 0;
-    transition: opacity 0.3s ease;
+#vecthare_settings [hidden] { display: none !important; }
+#vecthare_settings .inline-drawer-header {
+    background: var(--vh-tint);
+    border: 1px solid var(--vh-line);
+    padding: .6em .75em;
+    border-radius: .65em;
 }
-
-.vecthare-card:hover {
-    border-color: var(--vecthare-primary);
-    box-shadow:
-        0 8px 24px color-mix(in srgb, var(--vecthare-primary) 20%, transparent),
-        0 4px 8px color-mix(in srgb, black 15%, transparent);
-    transform: translateY(-4px);
+#vecthare_settings .inline-drawer-header i { color: var(--vh-accent); margin-inline-end: .4em; }
+#vecthare_settings .inline-drawer-content {
+    container-type: inline-size;
+    padding-inline: .6em;
+    text-shadow: none;
 }
-
-.vecthare-card:hover::before {
+#vecthare_settings .vecthare-settings-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--vh-line);
+}
+#vecthare_settings [role=tab] {
+    flex: 1;
+    min-width: 0;
+    padding: .75em .2em;
+    border: 0;
+    border-bottom: 3px solid transparent;
+    color: var(--vh-quiet);
+    background: transparent;
+    cursor: pointer;
+    font: inherit;
+    font-weight: 600;
+}
+#vecthare_settings [role=tab][aria-selected=true] {
+    border-color: currentColor;
+    color: var(--vh-accent);
+}
+#vecthare_settings [role=tabpanel] { padding-block: 1em .6em; }
+#vecthare_settings .vecthare-overview {
+    border: 1px solid var(--vh-line);
+    background: var(--vh-tint);
+    border-radius: .75em;
+    padding: .9em;
+}
+#vecthare_settings .vecthare-overview-row {
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    justify-content: space-between;
+}
+#vecthare_settings .vecthare-overview small {
+    display: block;
+    font-size: .83em;
+    color: var(--vh-quiet);
     opacity: 1;
 }
-
-.vecthare-card-header {
-    background: linear-gradient(135deg,
-        color-mix(in srgb, var(--vecthare-primary) 12%, transparent) 0%,
-        color-mix(in srgb, var(--vecthare-primary) 6%, transparent) 100%);
-    padding: 20px 24px;
-    border-bottom: 1px solid color-mix(in srgb, var(--vecthare-primary) 15%, transparent);
-    position: relative;
-    overflow: hidden;
+#vecthare_settings .vecthare-overview-metrics {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    border-top: 1px solid var(--vh-line);
+    margin-top: .8em;
+    padding-top: .7em;
+    gap: .55em;
 }
-
-/* Decorative glow removed for compatibility */
-
-.vecthare-card-title {
-    margin: 0;
-    color: var(--SmartThemeBodyColor);
-    font-size: 1.3em;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    position: relative;
-    z-index: 1;
+#vecthare_settings .vecthare-overview-metrics strong {
+    font-variant-numeric: tabular-nums;
+    color: var(--vh-accent);
+    font-size: 1.24em;
 }
-
-.vecthare-card-title .vecthare-icon {
-    width: 40px;
-    height: 40px;
-    background: linear-gradient(135deg,
-        color-mix(in srgb, var(--vecthare-primary) 20%, transparent) 0%,
-        color-mix(in srgb, var(--vecthare-primary) 10%, transparent) 100%);
-    border-radius: 12px;
+#vecthare_settings .vecthare-actions-grid {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    margin-block: .9em;
+    gap: .55em;
+}
+#vecthare_settings :is(.vecthare-action-btn,.vecthare-health-indicator) {
     display: flex;
+    gap: .5em;
     align-items: center;
     justify-content: center;
-    color: var(--vecthare-primary-bright);
-    font-size: 1.1em;
-    border: 1px solid color-mix(in srgb, var(--vecthare-primary) 25%, transparent);
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    flex-shrink: 0;
-    box-shadow: 0 2px 8px color-mix(in srgb, var(--vecthare-primary) 15%, transparent);
+    background: var(--vh-tint);
+    color: var(--vh-ink);
+    font-size: .92em;
+    font-weight: 600;
+    text-shadow: none;
+    border: 1px solid var(--vh-line);
+    padding: .65em .35em;
+    border-radius: .55em;
+    width: auto;
+    min-width: 0;
+    height: auto;
+    min-height: 44px;
+    box-shadow: none;
+    transform: none;
+    transition: background-color .15s;
 }
-
-.vecthare-card:hover .vecthare-icon {
-    transform: scale(1.1) rotate(5deg);
-    box-shadow: 0 4px 12px color-mix(in srgb, var(--vecthare-primary) 25%, transparent);
-    background: linear-gradient(135deg,
-        color-mix(in srgb, var(--vecthare-primary) 30%, transparent) 0%,
-        color-mix(in srgb, var(--vecthare-primary) 15%, transparent) 100%);
+#vecthare_settings .vecthare-health-indicator { padding-inline: .7em; }
+#vecthare_settings .vecthare-action-btn i { color: var(--vh-accent); transform: none; font-size: 1em; }
+#vecthare_settings .vecthare-action-btn::before { content: none; }
+#vecthare_settings #vecthare_vectorize_content { background: #b9b6ff; color: #1b1841; }
+#vecthare_settings #vecthare_vectorize_content i { color: inherit; }
+#vecthare_settings #vecthare_purge { color: color-mix(in srgb, #ff6868 60%, var(--vh-ink)); padding-inline: .8em; }
+#vecthare_settings :is(button,summary):hover { background-color: var(--vh-line); }
+#vecthare_settings .vecthare-options { border-top: 1px solid var(--vh-line); }
+#vecthare_settings .vecthare-options > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    font-weight: 600;
+    padding-block: .8em;
+    gap: .5em;
 }
-
-.vecthare-card-subtitle {
-    margin: 8px 0 0 0;
-    color: color-mix(in srgb, var(--SmartThemeBodyColor) 75%, transparent);
-    font-size: 0.9em;
-    font-style: italic;
-    position: relative;
-    z-index: 1;
+#vecthare_settings .vecthare-options > summary::-webkit-details-marker { display: none; }
+#vecthare_settings .vecthare-options > summary::after {
+    content: '';
+    width: .4em;
+    height: .4em;
+    margin-inline-end: .5em;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
 }
-
-.vecthare-card-body {
-    padding: 24px;
-    background: var(--SmartThemeBlurTintColor);
+#vecthare_settings .vecthare-options[open] { padding-bottom: .6em; }
+#vecthare_settings .vecthare-options[open] > summary { color: var(--vh-accent); }
+#vecthare_settings .vecthare-options[open] > summary::after { transform: rotate(45deg); }
+#vecthare_settings :is(select,input,textarea,button,div) { min-width: 0; max-width: 100%; }
+#vecthare_settings [style*="display: flex"], #vecthare_settings [style*="display:flex"] { flex-wrap: wrap; }
+#vecthare_settings #vecthare_world_info_settings [style*="flex:1"] { flex-basis: 6em !important; }
+#vecthare_settings .checkbox_label { display: flex; align-items: center; min-height: 42px; gap: .5em; }
+#vecthare_settings :is(label,label small) { color: var(--vh-ink); font-size: .95em; opacity: 1; }
+#vecthare_settings label span[id$="_value"] { color: var(--vh-accent); font-variant-numeric: tabular-nums; }
+#vecthare_settings .vecthare_hint {
+    display: block;
+    color: var(--vh-quiet);
+    font-size: .84em;
+    opacity: 1;
+    border: 0;
+    background: none;
+    font-style: normal;
+    line-height: 1.4;
+    margin: .2em 0 1em;
+    padding: 0;
 }
-
-/* Disabled subsection within cards */
-.vecthare-subsection-disabled {
-    opacity: 0.4;
-    pointer-events: none;
-    user-select: none;
-    transition: opacity 0.2s ease;
+#vecthare_settings :is(.vecthare-select,.vecthare-input,.text_pole,.vecthare-textarea) {
+    border: 1px solid var(--vh-line);
+    background-color: var(--vh-tint);
+    padding: .55em .6em;
+    width: 100%;
+    min-height: 42px;
+    margin: .35em 0 .6em;
+    box-shadow: none;
+    border-radius: .5em;
+    font-weight: 400;
 }
-
-.vecthare-subsection-disabled input[type="radio"],
-.vecthare-subsection-disabled input[type="checkbox"] {
-    cursor: not-allowed;
+#vecthare_settings .vecthare-slider { margin-block: .6em; width: 100%; }
+#vecthare_settings .vecthare-subsection-disabled { opacity: .5; pointer-events: none; }
+:is(#vecthare_settings,.vecthare-modal,.vecthare-visualizer-modal) :focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+}
+@container (max-width: 19em) {
+    #vecthare_settings .vecthare-settings-tabs { font-size: .9em; }
+    #vecthare_settings .vecthare-actions-grid { grid-template-columns: 1fr; }
+    #vecthare_settings .vecthare-overview-row { flex-wrap: wrap; }
 }

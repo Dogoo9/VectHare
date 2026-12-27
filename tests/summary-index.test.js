@@ -70,7 +70,7 @@ it('separates banks, branches and embedding profiles', () => {
 
 it('stops between batches and queues removal behind an interrupted build', async () => {
     const controller = new AbortController();
-    const index = openSummaryIndex(settings, 'card-A');
+    const index = openSummaryIndex({ ...settings, insert_batch_size: 1 }, 'card-A');
     expect(index.enabled).toBe(false);
     index.enable();
     const syncing = index.sync(snippets, controller.signal, done => { if (done === 1) controller.abort(); });
@@ -88,4 +88,14 @@ it('uses the same model for deletion and insertion after editing a summary', asy
     await index.sync([]);
     const calls = requests.filter(r => r.url.endsWith('/delete') || r.url.endsWith('/insert'));
     expect(calls.map(r => r.body.model)).toEqual(['test-model', 'test-model']);
+});
+
+it('keeps the last successful rows if indexing a replacement fails', async () => {
+    const index = openSummaryIndex(settings, 'replacement');
+    index.enable();
+    await index.sync(snippets);
+    const failed = new AbortController();
+    await expect(index.sync([{ id: 'a', text: 'new' }], failed.signal, () => failed.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    expect(rows.map(row => row.text)).toEqual(snippets.map(item => item.text));
+    expect(requests.filter(req => req.url.endsWith('/delete'))).toHaveLength(0);
 });

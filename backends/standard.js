@@ -2,8 +2,8 @@
  * ============================================================================
  * STANDARD BACKEND (Vectra - ST Native + Plugin)
  * ============================================================================
- * Uses ST's native /api/vector/* endpoints as the primary method.
- * Falls back to Similharity plugin endpoints if available for extended features.
+ * Uses Similharity for metadata and scored search when available.
+ * Supports native SillyTavern on installations without the plugin.
  *
  * This is the default backend - no setup required.
  *
@@ -14,13 +14,12 @@
 
 import { getRequestHeaders } from '../../../../../script.js';
 import { VectorBackend } from './backend-interface.js';
-import '../core/providers.js'; // side effects only
 import { extension_settings } from '../../../../extensions.js';
 import { textgen_types, textgenerationwebui_settings } from '../../../../textgen-settings.js';
 import { oai_settings } from '../../../../openai.js';
 import { secret_state } from '../../../../secrets.js';
 import AsyncUtils from '../utils/async-utils.js';
-import { pluginRequest, modelFromSettings } from './similharity-backend.js';
+import { pluginRequest, modelFromSettings, SimilharityBackend } from './similharity-backend.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -93,13 +92,35 @@ function getProviderSpecificParams(settings, isQuery = false) {
     return params;
 }
 
+// Native SillyTavern filters by similarity but returns metadata without
+// scores. Preserve the verified lower bound and the original rank, including
+// explicit zeroes from hosts which do return scores.
+function nativeResults(data, threshold) {
+    const metadata = (data.metadata || []).map((row, i) => ({
+        ...row,
+        hash: row.hash ?? data.hashes?.[i],
+        ...(row.score == null && { score: threshold, scoreUnavailable: true }),
+    }));
+    return { hashes: metadata.map(row => row.hash), metadata };
+}
+
+function pluginSettings(settings, queryVector) {
+    return {
+        ...settings,
+        inference_request_args: queryVector ? {} : settings.inference_request_args ?? getProviderSpecificParams(settings, true),
+    };
+}
+
 export class StandardBackend extends VectorBackend {
     constructor() {
         super();
         this.pluginAvailable = false;
+        this.pluginSearch = new SimilharityBackend('vectra', 'Vectra');
     }
 
     async initialize(settings) {
+        this.checked = true;
+        this.lastProbe = Date.now();
         // Check if plugin is available
         logger.debug('VectHare: Checking plugin availability...');
         try {
@@ -108,6 +129,7 @@ export class StandardBackend extends VectorBackend {
             this.pluginAvailable = response.ok;
 
             if (this.pluginAvailable) {
+                this.pluginSearch.multiSupported = undefined;
                 await pluginRequest('/backend/init/vectra', { method: 'POST' });
                 logger.debug('VectHare: Standard backend initialized (plugin available)');
             } else {
@@ -121,7 +143,9 @@ export class StandardBackend extends VectorBackend {
     }
 
     async healthCheck() {
-        // Native ST API is always available if ST is running
+        // A tab can outlive a server restart or plugin installation.
+        if (this.checked && Date.now() - this.lastProbe >= 60000) await this.initialize();
+        if (this.pluginAvailable) return true;
         try {
             // Quick test: try to list a non-existent collection (should return empty array or error)
             const response = await fetch('/api/vector/list', {
@@ -142,20 +166,19 @@ export class StandardBackend extends VectorBackend {
 
     /**
      * Get saved hashes for a collection
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async getSavedHashes(collectionId, settings) {
-        const providerParams = getProviderSpecificParams(settings, false);
         const model = modelFromSettings(settings);
 
         const response = await fetch('/api/vector/list', {
             method: 'POST',
+            ...(settings.embedding_signal && { signal: settings.embedding_signal }),
             headers: getRequestHeaders(),
             body: JSON.stringify({
                 collectionId: collectionId,
                 source: settings.source || 'transformers',
                 model: model,
-                ...providerParams,
             }),
         });
 
@@ -168,7 +191,8 @@ export class StandardBackend extends VectorBackend {
 
         const data = await response.json();
         // Native API returns array of hashes directly
-        return Array.isArray(data) ? data : [];
+        if (!Array.isArray(data)) throw new Error('Native vector storage returned an invalid hash list.');
+        return data;
     }
 
     /**
@@ -185,8 +209,8 @@ export class StandardBackend extends VectorBackend {
         // Log chunk statistics for debugging OOM issues
         const textLengths = items.map(item => (item.text || '').length);
         const maxLen = Math.max(...textLengths);
-        const avgLen = Math.round(textLengths.reduce((a, b) => a + b, 0) / textLengths.length);
         const longestChunkIndex = textLengths.indexOf(maxLen);
+        const avgLen = Math.round(textLengths.reduce((a, b) => a + b, 0) / textLengths.length);
 
         // Count how many chunks have keywords
         const chunksWithKeywords = items.filter(item => item.keywords && item.keywords.length > 0).length;
@@ -202,7 +226,6 @@ export class StandardBackend extends VectorBackend {
         // Warn if chunks are unusually large (potential OOM risk)
         if (maxLen > 2000) {
             console.warn(`VectHare: Large chunk detected (${maxLen} chars). If you see OOM errors, try reducing chunk size.`);
-            console.warn(`VectHare: Problematic chunk preview: "${(items[longestChunkIndex]?.text || '').substring(0, 100)}..."`);
         }
 
         try {
@@ -221,6 +244,8 @@ export class StandardBackend extends VectorBackend {
 
             const payload = usePluginApi ? {
                 backend: 'vectra',
+                ...(!items[0]?.vector && (settings.inference_request_args ?? providerParams)),
+                ...(settings.embedding_document_prefix && { embeddingPrefix: settings.embedding_document_prefix }),
                 collectionId: collectionId,
                 items: items.map(item => {
                     const mappedItem = {
@@ -268,6 +293,7 @@ export class StandardBackend extends VectorBackend {
 
             const response = await fetch(endpoint, {
                 method: 'POST',
+                ...(settings.embedding_signal && { signal: settings.embedding_signal }),
                 headers: getRequestHeaders(),
                 body: JSON.stringify(payload),
             });
@@ -296,11 +322,13 @@ export class StandardBackend extends VectorBackend {
 
     /**
      * Delete vector items from a collection
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async deleteVectorItems(collectionId, hashes, settings) {
+        if (this.pluginAvailable) return this.pluginSearch.deleteVectorItems(collectionId, hashes, settings);
         const response = await fetch('/api/vector/delete', {
             method: 'POST',
+            ...(settings.embedding_signal && { signal: settings.embedding_signal }),
             headers: getRequestHeaders(),
             body: JSON.stringify({
                 collectionId: collectionId,
@@ -318,16 +346,12 @@ export class StandardBackend extends VectorBackend {
 
     /**
      * Query a collection for similar vectors
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async queryCollection(collectionId, searchText, topK, settings, queryVector = null) {
-        if (queryVector && this.pluginAvailable) {
-            const response = await pluginRequest('/chunks/query', { body: { backend: 'vectra', collectionId, queryVector, topK,
-                    threshold: settings.score_threshold || 0, source: settings.source || 'transformers', model: modelFromSettings(settings) } });
-            if (!response.ok) throw new Error(`Precomputed vector query failed: HTTP ${response.status}`);
-            const data = await response.json();
-            if (!data.success || !Array.isArray(data.results)) throw new Error('Invalid precomputed vector query response.');
-            return { hashes: data.results.map(r => r.hash), metadata: data.results.map(r => ({ ...r.metadata, text: r.text, hash: r.hash, score: r.score })) };
+        if (this.pluginAvailable) {
+            return this.pluginSearch.queryCollection(collectionId, searchText, topK,
+                pluginSettings(settings, queryVector), queryVector, settings.score_threshold ?? 0);
         }
         if (queryVector && !['webllm', 'koboldcpp'].includes(settings.source)) throw new Error('This native namespace does not accept precomputed vectors. Similharity is required.');
         const providerParams = getProviderSpecificParams(settings, true);
@@ -350,6 +374,7 @@ export class StandardBackend extends VectorBackend {
 
         const response = await fetch('/api/vector/query', {
             method: 'POST',
+            ...(settings.embedding_signal && { signal: settings.embedding_signal }),
             headers: getRequestHeaders(),
             body: JSON.stringify(requestBody),
         });
@@ -361,28 +386,19 @@ export class StandardBackend extends VectorBackend {
 
         const data = await response.json();
 
-        // Native API returns { hashes: [], metadata: [] }
-        return {
-            hashes: data.hashes || [],
-            metadata: (data.metadata || []).map((m, idx) => ({
-                hash: data.hashes?.[idx],
-                text: m.text,
-                score: m.score || 0,
-                ...m,
-            })),
-        };
+        return nativeResults(data, requestBody.threshold);
     }
 
     /**
      * Query multiple collections
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async queryMultipleCollections(collectionIds, searchText, topK, threshold, settings, queryVector = null) {
-        if (queryVector && this.pluginAvailable) {
-            const results = {};
-            for (const id of collectionIds) results[id] = await this.queryCollection(id, searchText, topK, { ...settings, score_threshold: threshold }, queryVector);
-            return results;
+        if (this.pluginAvailable) {
+            return this.pluginSearch.queryMultipleCollections(collectionIds, searchText, topK, threshold,
+                pluginSettings(settings, queryVector), queryVector);
         }
+        threshold = settings.native_score_threshold ?? threshold;
         if (queryVector && !['webllm', 'koboldcpp'].includes(settings.source)) throw new Error('This native namespace does not accept precomputed vectors. Similharity is required.');
         const providerParams = getProviderSpecificParams(settings, true);
         const model = modelFromSettings(settings);
@@ -403,6 +419,7 @@ export class StandardBackend extends VectorBackend {
 
         const response = await fetch('/api/vector/query-multi', {
             method: 'POST',
+            ...(settings.embedding_signal && { signal: settings.embedding_signal }),
             headers: getRequestHeaders(),
             body: JSON.stringify(requestBody),
         });
@@ -429,12 +446,13 @@ export class StandardBackend extends VectorBackend {
             return results;
         }
 
-        return await response.json();
+        const data = await response.json();
+        return Object.fromEntries(Object.entries(data).map(([id, rows]) => [id, nativeResults(rows, threshold)]));
     }
 
     /**
      * Purge (delete) a collection
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async purgeVectorIndex(collectionId, settings) {
         if (this.pluginAvailable) {
@@ -452,7 +470,7 @@ export class StandardBackend extends VectorBackend {
 
     /**
      * Purge all vector indexes
-     * Uses native ST API
+     * Uses the selected Vectra API
      */
     async purgeAllVectorIndexes(settings) {
         const response = await fetch('/api/vector/purge-all', {
@@ -475,29 +493,25 @@ export class StandardBackend extends VectorBackend {
      * Falls back to basic hash list if plugin unavailable
      */
     async listChunks(collectionId, settings, options = {}) {
-        if (this.pluginAvailable) {
-            try {
-                const response = await pluginRequest('/chunks/list', { body: {
-                        backend: 'vectra',
-                        collectionId: collectionId,
-                        source: settings.source || 'transformers',
-                        model: modelFromSettings(settings),
-                        offset: options.offset || 0,
-                        limit: options.limit || 100,
-                        includeVectors: options.includeVectors || false,
-                    } });
-
-                if (response.ok) {
-                    return await response.json();
-                }
-            } catch (e) {
-                console.warn('VectHare: Plugin listChunks failed, using native fallback');
-            }
+        if (this.pluginAvailable || (settings._storageReadOnly && !this.checked)) {
+            const response = await pluginRequest('/chunks/list', {
+                signal: settings.embedding_signal,
+                body: {
+                    backend: 'vectra', collectionId, source: settings.source || 'transformers',
+                    model: modelFromSettings(settings), offset: options.offset || 0,
+                    limit: options.limit || 100, includeVectors: options.includeVectors || false,
+                    ...(options.hashesOnly && { hashesOnly: true }),
+                },
+            });
+            if (response.ok) return response.json();
+            // Never turn a storage failure into an apparently empty snapshot.
+            if (![404, 405].includes(response.status)) throw new Error(`Vectra enumeration failed (${response.status})`);
         }
 
         // Fallback: use native list (hashes only)
         const hashes = await this.getSavedHashes(collectionId, settings);
         return {
+            hashesOnly: true,
             items: hashes.map(hash => ({ hash, text: '', metadata: {} })),
             total: hashes.length,
         };
@@ -539,20 +553,9 @@ export class StandardBackend extends VectorBackend {
             throw new Error('Chunk text editing requires the Similharity plugin');
         }
 
-        const response = await pluginRequest(`/chunks/${encodeURIComponent(hash)}/text`, { method: 'PATCH', body: {
-                backend: 'vectra',
-                collectionId: collectionId,
-                text: newText,
-                source: settings.source || 'transformers',
-                model: modelFromSettings(settings),
-            } });
-
-        if (!response.ok) {
-            const errorBody = await response.text().catch(() => 'No response body');
-            throw new Error(`Failed to update chunk text: ${response.status} ${response.statusText} - ${errorBody}`);
-        }
-
-        return await response.json();
+        return this.pluginSearch.updateChunkText(collectionId, hash, newText, {
+            ...settings, inference_request_args: settings.inference_request_args ?? getProviderSpecificParams(settings),
+        });
     }
 
     /**

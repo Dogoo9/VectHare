@@ -8,10 +8,22 @@ const AsyncUtils = {
     /**
      * Resolves after `ms` milliseconds.
      * @param {number} ms
+     * @param {AbortSignal} [signal] Cancels a queued request
      * @returns {Promise<void>}
      */
-    sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+    sleep(ms, signal) {
+        return new Promise((resolve, reject) => {
+            signal?.throwIfAborted();
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', cancel);
+                resolve();
+            }, ms);
+            function cancel() {
+                clearTimeout(timer);
+                reject(signal.reason);
+            }
+            signal?.addEventListener('abort', cancel, { once: true });
+        });
     },
 
     /**
@@ -41,9 +53,9 @@ const AsyncUtils = {
             try {
                 return await fn();
             } catch (error) {
-                if (attempt >= maxAttempts || !shouldRetry(error)) throw error;
+                if (error.name === 'AbortError' || attempt >= maxAttempts || !shouldRetry(error)) throw error;
                 onRetry?.(attempt, error);
-                await this.sleep(currentDelay);
+                await this.sleep(currentDelay, options.signal);
                 currentDelay = Math.min(currentDelay * backoffFactor, maxDelay);
             }
         }

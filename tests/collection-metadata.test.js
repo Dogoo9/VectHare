@@ -16,6 +16,9 @@ import { extension_settings } from '../core/../../../../extensions.js';
 import {
     setCollectionMeta,
     setCollectionLock,
+    setCollectionCharacterLock,
+    removeCollectionCharacterLock,
+    isCollectionLockedToCharacter,
     shouldCollectionActivate,
     addCollectionToChatPolicy,
     setChatCollectionPolicy,
@@ -29,6 +32,16 @@ import {
 describe('collection metadata activation policies', () => {
     beforeEach(() => {
         extension_settings.vecthare = { collections: {}, chatCollectionPolicies: {} };
+    });
+
+    it('respects numeric zero as the first character ID for strict locks', async () => {
+        setCollectionMeta('book', { enabled: true, alwaysActive: true, lockMode: 'exclusive' });
+        setCollectionCharacterLock('book', 0);
+        expect(isCollectionLockedToCharacter('book', '0')).toBe(true);
+        expect(await shouldCollectionActivate('book', { currentCharacterId: 0 })).toBe(true);
+        expect(await shouldCollectionActivate('book', { currentCharacterId: 1 })).toBe(false);
+        removeCollectionCharacterLock('book', 0);
+        expect(isCollectionLockedToCharacter('book', 0)).toBe(false);
     });
 
     it('should block exclusive chat-locked collections outside their locked chat', async () => {

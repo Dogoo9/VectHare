@@ -23,6 +23,7 @@ const XSS_NAME = '<img src=x onerror="window.__xss=1">';
 vi.mock('../core/collection-loader.js', async importOriginal => ({
     ...await importOriginal(),
     discoverExistingCollections: vi.fn(async () => []),
+    doesChatHaveVectors: vi.fn(),
     loadAllCollections: vi.fn(async () => [{
         id: 'vecthare_chat_alice_u1',
         registryKey: 'standard:transformers:vecthare_chat_alice_u1',
@@ -237,4 +238,64 @@ it('shows and saves independent deduplication rules with index matching off by d
     $('#vecthare_dedup_index').prop('checked', true).trigger('change');
     $('#vecthare_dedup_entry_uid').prop('checked', false).trigger('change');
     expect(extension_settings.vecthare).toMatchObject({ dedup_index: true, dedup_entry_uid: false, dedup_hash: true });
+});
+
+it('navigates the drawer by keyboard and reflects retrieval changes on Chat', async () => {
+    const { renderSettings } = await import('../ui/ui-manager.js');
+    renderSettings('extensions_settings2', baseSettings(), {});
+    const chat = document.querySelector('#vecthare_tab_chat_btn');
+    chat.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    expect(document.activeElement.id).toBe('vecthare_tab_retrieval_btn');
+    expect(document.querySelector('#vecthare_panel_chat').hidden).toBe(true);
+    expect(document.querySelector('#vecthare_panel_retrieval').hidden).toBe(false);
+    $('#vecthare_query_depth').val('36').trigger('input');
+    chat.click();
+    expect(chat.getAttribute('aria-selected')).toBe('true');
+    expect($('#vecthare_overview_depth').text()).toBe('36');
+});
+
+it('keeps history stable while open and restores the latest search when reopened', async () => {
+    const { createDebugData, setLastSearchDebug, clearSearchDebug, openSearchDebugModal } = await import('../ui/search-debug.js');
+    for (const query of ['First query', 'Second query']) setLastSearchDebug({ ...createDebugData(), query });
+    openSearchDebugModal();
+    setLastSearchDebug({ ...createDebugData(), query: 'Latest query' });
+    $('.vecthare-debug-history-tab[data-history-index="1"]').trigger('click');
+    expect($('.vecthare-debug-query-preview').text()).toContain('First query');
+    document.getElementById('vecthare_search_debug_close').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect($('#vecthare_search_debug_modal')).toHaveLength(0);
+    openSearchDebugModal();
+    expect($('.vecthare-debug-query-preview').text()).toContain('Latest query');
+    clearSearchDebug();
+    expect($('#vecthare_search_debug_modal')).toHaveLength(0);
+});
+
+it('connects the chosen backend for this chat and keeps the selection across settings changes', async () => {
+    const { renderSettings } = await import('../ui/ui-manager.js');
+    const { getChatCollectionId } = await import('../core/chat-vectorization.js');
+    const { doesChatHaveVectors, registerCollection, chatSyncTarget, unregisterCollection } = await import('../core/collection-loader.js');
+    const { getCollectionMeta } = await import('../core/collection-metadata.js');
+    const { applySettingsSnapshot } = await import('../ui/settings-store.js');
+    const id = getChatCollectionId();
+    const matches = ['standard', 'qdrant'].map(backend => ({
+        collectionId: id, registryKey: `${backend}:ollama:${id}`, backend, source: 'ollama', model: 'port', chunkCount: null,
+    }));
+    for (const item of matches) registerCollection(item.registryKey);
+    doesChatHaveVectors.mockResolvedValueOnce({ hasVectors: true, allMatches: matches });
+    const changed = vi.fn();
+    renderSettings('extensions_settings2', baseSettings(), { onSyncTargetChanged: changed });
+    $('#vecthare_autosync_enabled').prop('checked', true).trigger('input');
+    await vi.waitFor(() => expect(document.querySelectorAll('input[name=vecthare_sync_target]')).toHaveLength(2));
+    const dialog = document.getElementById('vecthare_autosync_confirm_modal');
+    expect(dialog.textContent).toContain('Count unavailable');
+    expect(dialog.querySelector('.vecthare-delete-ghost')).toBeNull();
+    dialog.querySelectorAll('input')[1].click();
+    dialog.querySelector('[data-action=reconnect]').click();
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
+    applySettingsSnapshot({ chatSyncTargets: {} });
+    expect(chatSyncTarget(id)).toBe(matches[1].registryKey);
+    expect(getCollectionMeta(chatSyncTarget(id))).toMatchObject({ autoSync: true, storageLocator: { backend: 'qdrant', model: 'port' } });
+    expect(getCollectionMeta(matches[0].registryKey).autoSync).toBe(false);
+    unregisterCollection(matches[1].registryKey);
+    expect(chatSyncTarget(id)).toBe(id);
+    expect(errors).toEqual([]);
 });

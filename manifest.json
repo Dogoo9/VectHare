@@ -7,8 +7,8 @@
     "js": "index.js",
     "css": "vecthare.css",
     "author": "Coneja Chibi",
-    "version": "2.2.0-alpha",
-    "homePage": "https://github.com/Coneja-Chibi/VectHare",
+    "version": "2.3.0-alpha",
+    "homePage": "https://github.com/Dogoo9/VectHare",
     "description": "Advanced RAG system with temporal decay, importance weighting, and intelligent chunking",
     "auto_update": true
 }

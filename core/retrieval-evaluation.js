@@ -13,12 +13,15 @@ const ids = results => results.map(result => result.result?.hash ?? result.hash)
 
 /** Compute common retrieval metrics for one ranked result list. */
 export function retrievalMetrics(ranking, relevance, k) {
+    // A repeated wire identifier cannot count as two relevant documents.
+    ranking = [...new Set(ranking.map(String))];
+    const gradeFor = id => Object.hasOwn(relevance, id) ? Number(relevance[id]) || 0 : 0;
     const selected = ranking.slice(0, k);
     const relevant = Object.values(relevance).filter(value => value > 0).length;
-    const hits = selected.filter(id => (relevance[id] || 0) > 0).length;
-    const first = ranking.findIndex(id => (relevance[id] || 0) > 0);
+    const hits = selected.filter(id => gradeFor(id) > 0).length;
+    const first = ranking.findIndex(id => gradeFor(id) > 0);
     const dcg = selected.reduce((sum, id, index) =>
-        sum + ((2 ** (relevance[id] || 0)) - 1) / Math.log2(index + 2), 0);
+        sum + ((2 ** gradeFor(id)) - 1) / Math.log2(index + 2), 0);
     const ideal = Object.values(relevance).sort((a, b) => b - a).slice(0, k)
         .reduce((sum, grade, index) => sum + ((2 ** grade) - 1) / Math.log2(index + 2), 0);
     return {

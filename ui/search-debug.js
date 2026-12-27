@@ -18,10 +18,22 @@
 // STATE
 // ============================================================================
 
+import { bindModal } from './navigation.js';
 import { logger } from '../utils/logger.js';
 import { escapeHtml } from '../utils/html.js';
 
 let lastDebugData = null;
+let displayedHistory = [];
+let displayedDebug = null;
+let releaseFocus;
+let opener;
+
+export function clearSearchDebug() {
+    lastDebugData = null;
+    queryHistory.length = 0;
+    if (displayedDebug) closeSearchDebugModal();
+}
+
 const queryHistory = []; // Store last N queries
 const MAX_QUERY_HISTORY = 13;
 
@@ -178,20 +190,26 @@ export function openSearchDebugModal() {
     // Remove existing modal
     $('#vecthare_search_debug_modal').remove();
 
-    const html = createModalHtml(lastDebugData);
+    opener = document.activeElement;
+    displayedHistory = queryHistory.slice();
+    displayedDebug = lastDebugData;
+    const html = createModalHtml(displayedDebug);
     $('body').append(html);
 
     bindEvents();
-    $('#vecthare_search_debug_modal').fadeIn(200);
+    $('#vecthare_search_debug_modal').fadeIn(120);
+    releaseFocus = bindModal(document.getElementById('vecthare_search_debug_modal'), closeSearchDebugModal, opener);
 }
 
 /**
  * Closes the search debug modal
  */
 export function closeSearchDebugModal() {
-    $('#vecthare_search_debug_modal').fadeOut(200, function() {
-        $(this).remove();
-    });
+    $('#vecthare_search_debug_modal').remove();
+    displayedHistory = [];
+    displayedDebug = null;
+    releaseFocus?.();
+    releaseFocus = opener = null;
 }
 
 /**
@@ -207,9 +225,9 @@ function createModalHtml(data, historyIndex = 0) {
         : data.query;
 
     // Build history tabs
-    const historyTabs = queryHistory.length > 1 ? `
+    const historyTabs = displayedHistory.length > 1 ? `
         <div class="vecthare-debug-history-tabs">
-            ${queryHistory.map((q, idx) => {
+            ${displayedHistory.map((q, idx) => {
                 const isActive = idx === historyIndex;
                 const injectedCount = q.stages.injected?.length || 0;
                 const statusClass = injectedCount > 0 ? 'tab-success' : 'tab-empty';
@@ -226,16 +244,16 @@ function createModalHtml(data, historyIndex = 0) {
     ` : '';
 
     return `
-        <div id="vecthare_search_debug_modal" class="vecthare-modal" style="display: none;">
+        <div id="vecthare_search_debug_modal" role="dialog" aria-modal="true" aria-labelledby="vecthare_search_debug_title" class="vecthare-modal" style="display: none;">
             <div class="vecthare-modal-overlay"></div>
             <div class="vecthare-modal-content vecthare-search-debug-content">
                 <!-- Header -->
                 <div class="vecthare-modal-header">
-                    <h3><i class="fa-solid fa-bug"></i> Search Debug</h3>
+                    <h3 id="vecthare_search_debug_title"><i class="fa-solid fa-bug"></i> <span data-i18n="Search Debug">Search Debug</span></h3>
                     <button class="vecthare-debug-copy-btn" id="vecthare_copy_diagnostic" title="Copy diagnostic dump">
                         <i class="fa-solid fa-copy"></i> Copy Debug
                     </button>
-                    <button class="vecthare-modal-close" id="vecthare_search_debug_close">✕</button>
+                    <button class="vecthare-modal-close" id="vecthare_search_debug_close" data-vecthare-close aria-label="Close" data-i18n="[aria-label]Close">✕</button>
                 </div>
 
                 <!-- History Tabs -->
@@ -1553,12 +1571,12 @@ function showDiagnosticText(dump) {
  * Copies diagnostic dump to clipboard
  */
 async function copyDiagnosticDump() {
-    if (!lastDebugData) {
+    if (!displayedDebug) {
         toastr.warning('No debug data available');
         return;
     }
 
-    const dump = generateDiagnosticDump(lastDebugData);
+    const dump = generateDiagnosticDump(displayedDebug);
     try {
         await navigator.clipboard.writeText(dump);
         document.getElementById('vecthare_diagnostic_copy')?.remove();
@@ -1588,7 +1606,7 @@ function bindEvents() {
 
     // Close on background click
     $('#vecthare_search_debug_modal').on('click', function(e) {
-        if (e.target === this) {
+        if (e.target === this || e.target.classList.contains('vecthare-modal-overlay')) {
             closeSearchDebugModal();
         }
     });
@@ -1596,13 +1614,15 @@ function bindEvents() {
     // History tabs - switch between past queries
     $('.vecthare-debug-history-tab').on('click', function() {
         const historyIndex = parseInt($(this).data('history-index'));
-        if (queryHistory[historyIndex]) {
-            lastDebugData = queryHistory[historyIndex];
+        if (displayedHistory[historyIndex]) {
+            displayedDebug = displayedHistory[historyIndex];
             // Refresh the modal content
-            const newHtml = createModalHtml(lastDebugData, historyIndex);
+            const newHtml = createModalHtml(displayedDebug, historyIndex);
             $('#vecthare_search_debug_modal').replaceWith(newHtml);
             $('#vecthare_search_debug_modal').show();
             bindEvents();
+            releaseFocus = bindModal(document.getElementById('vecthare_search_debug_modal'), closeSearchDebugModal, opener);
+            document.querySelector(`.vecthare-debug-history-tab[data-history-index="${historyIndex}"]`)?.focus();
         }
     });
 
@@ -1629,7 +1649,7 @@ function bindEvents() {
     });
 
     // Expandable chunks
-    $(document).off('click.chunkExpand').on('click.chunkExpand', '.vecthare-debug-chunk-expandable', function(e) {
+    $('#vecthare_search_debug_modal').on('click', '.vecthare-debug-chunk-expandable', function(e) {
         // Don't trigger if clicking on a link or button inside
         if ($(e.target).is('a, button')) return;
 
@@ -1652,7 +1672,7 @@ function bindEvents() {
         $('.vecthare-debug-stage-tab').removeClass('active');
         $(this).addClass('active');
 
-        const data = lastDebugData;
+        const data = displayedDebug;
         if (data && data.stages[stage]) {
             $('#vecthare_debug_stage_content').html(
                 renderStageChunks(data.stages[stage], stage, data)

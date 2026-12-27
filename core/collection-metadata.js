@@ -845,7 +845,7 @@ export function getCollectionLockCount(collectionId) {
  * @param {string} characterId - Character ID to lock to
  */
 export function setCollectionCharacterLock(collectionId, characterId) {
-    if (!collectionId || !characterId) return;
+    if (!collectionId || characterId == null || characterId === '') return;
     const meta = getCollectionMeta(collectionId);
     const update = {};
 
@@ -868,7 +868,7 @@ export function setCollectionCharacterLock(collectionId, characterId) {
  * @param {string} characterId - Character ID to remove from lock list
  */
 export function removeCollectionCharacterLock(collectionId, characterId) {
-    if (!collectionId || !characterId) return;
+    if (!collectionId || characterId == null || characterId === '') return;
     const meta = getCollectionMeta(collectionId);
     const update = {};
 
@@ -899,7 +899,7 @@ export function getCollectionCharacterLocks(collectionId) {
  * @returns {boolean}
  */
 export function isCollectionLockedToCharacter(collectionId, characterId) {
-    if (!collectionId || !characterId) return false;
+    if (!collectionId || characterId == null || characterId === '') return false;
     const locks = getCollectionCharacterLocks(collectionId);
     return locks.some(id => String(id) === String(characterId));
 }
@@ -1110,7 +1110,7 @@ export async function shouldCollectionActivate(collectionId, context) {
         const hasChatLocks = chatLocks.length > 0;
         const hasCharacterLocks = characterLocks.length > 0;
         const chatAllowed = hasChatLocks && currentChatId && chatLocks.some(id => String(id) === String(currentChatId));
-        const characterAllowed = hasCharacterLocks && currentCharacterId && characterLocks.some(id => String(id) === String(currentCharacterId));
+        const characterAllowed = hasCharacterLocks && currentCharacterId != null && characterLocks.some(id => String(id) === String(currentCharacterId));
 
         if ((hasChatLocks || hasCharacterLocks) && !chatAllowed && !characterAllowed) {
             logger.debug(`[VectHare Activation Filter] Collection ${collectionId}: ✗ LOCKED_TO_OTHER_CONTEXT`);
@@ -1142,7 +1142,7 @@ export async function shouldCollectionActivate(collectionId, context) {
     }
 
     // Priority 2.6: Check if locked to current character (overrides other conditions)
-    if (currentCharacterId && isCollectionLockedToCharacter(collectionId, currentCharacterId)) {
+    if (currentCharacterId != null && isCollectionLockedToCharacter(collectionId, currentCharacterId)) {
         logger.debug(`[VectHare Activation Filter] Collection ${collectionId}: ✓ LOCKED_TO_CURRENT_CHARACTER (${currentCharacterId})`);
         recordDecision('queried', 'Locked to current character');
         return true;

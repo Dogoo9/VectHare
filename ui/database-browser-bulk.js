@@ -40,7 +40,12 @@ export function renderBulkList() {
     collections = collections.filter((c) => !c.enabled);
   }
 
+  const visible = new Set(collections.map(collection => collection.registryKey || collection.id));
+  for (const key of browserState.bulkSelected) {
+    if (!visible.has(key)) browserState.bulkSelected.delete(key);
+  }
   if (collections.length === 0) {
+    updateBulkCount();
     $("#vecthare_bulk_list").html(`
             <div class="vecthare-bulk-empty">
                 ${icons.folder(48)}
@@ -56,9 +61,9 @@ export function renderBulkList() {
     const isSelected = browserState.bulkSelected.has(uniqueKey);
 
     html += `
-            <div class="vecthare-bulk-item ${isSelected ? "selected" : ""}" data-key="${uniqueKey}">
+            <div class="vecthare-bulk-item ${isSelected ? "selected" : ""}" data-key="${escapeHtml(uniqueKey)}">
                 <label class="vecthare-bulk-checkbox">
-                    <input type="checkbox" ${isSelected ? "checked" : ""} data-key="${uniqueKey}">
+                    <input type="checkbox" ${isSelected ? "checked" : ""} data-key="${escapeHtml(uniqueKey)}">
                 </label>
                 <div class="vecthare-bulk-item-info">
                     <span class="vecthare-bulk-item-name">${escapeHtml(collection.name || collection.id)}</span>
@@ -119,7 +124,7 @@ export function bindBulkEvents() {
   $("#vecthare_bulk_list")
     .off("change", 'input[type="checkbox"]')
     .on("change", 'input[type="checkbox"]', function () {
-      const key = $(this).data("key");
+      const key = this.dataset.key;
       if ($(this).is(":checked")) {
         browserState.bulkSelected.add(key);
       } else {
@@ -294,6 +299,9 @@ export function bindBulkEvents() {
  */
 function updateBulkCount() {
   const count = browserState.bulkSelected.size;
+  const rows = document.querySelectorAll('#vecthare_bulk_list input[type="checkbox"]').length;
+  $("#vecthare_bulk_select_all").prop("checked", count > 0 && count === rows)
+    .prop("indeterminate", count > 0 && count < rows);
   $("#vecthare_bulk_count").text(`${count} selected`);
 
   // Enable/disable buttons based on selection

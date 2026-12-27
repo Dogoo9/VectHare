@@ -45,3 +45,83 @@ it('sends task prefixes and extracted keywords only on the matching plugin reque
     expect(bodies.map(body => body.embeddingPrefix)).toEqual(['Q: ', 'Q: ', 'D: ', 'D: ', undefined]);
     expect(bodies[1]).toMatchObject({ keywords: ['alice'], hybridOptions: { textWeight: 0.3 } });
 });
+
+it('keeps native metadata aligned with its filtered hashes and respects explicit zero scores', async () => {
+    const backend = new StandardBackend();
+    const row = { hashes: [8, 9, 10], metadata: [{ hash: 8, text: 'ok' }, { hash: 9, score: 0 }] };
+    fetchMock.mockResolvedValueOnce(Response.json(row)).mockResolvedValueOnce(Response.json({ port: row }));
+    const single = await backend.queryCollection('port', 'home', 3, { score_threshold: 0.42 });
+    expect(single.hashes).toEqual([8, 9]);
+    expect(single.metadata[0]).toMatchObject({ score: 0.42, scoreUnavailable: true });
+    expect(single.metadata[1]).toEqual({ hash: 9, score: 0 });
+    const multi = await backend.queryMultipleCollections(['port'], 'home', 3, 0, { native_score_threshold: 0.42 });
+    expect(multi.port).toEqual(single);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).threshold).toBe(0.42);
+});
+
+it('forwards alternative endpoints, prefixes and cancellation to Similharity for Vectra', async () => {
+    const backend = new StandardBackend();
+    backend.pluginAvailable = true;
+    const controller = new AbortController();
+    const profile = {
+        source: 'llamacpp', use_alt_endpoint: true, alt_endpoint_url: 'http://llama.invalid/embedding',
+        embedding_signal: controller.signal, embedding_query_prefix: 'Q: ', embedding_document_prefix: 'D: ',
+    };
+    await backend.insertVectorItems('doc', [{ hash: 7, text: 'doc' }], profile);
+    await backend.queryCollection('doc', 'query', 1, profile);
+    await backend.updateChunkText('doc', 7, 'edited', profile);
+    const bodies = fetchMock.mock.calls.map(([, options]) => {
+        expect(options.signal).toBe(controller.signal);
+        const body = JSON.parse(options.body);
+        expect(body.apiUrl).toBe(profile.alt_endpoint_url);
+        return body;
+    });
+    expect(bodies.map(body => body.embeddingPrefix)).toEqual(['D: ', 'Q: ', 'D: ']);
+    expect(bodies[2].preserveHash).toBe(true);
+});
+
+it('batches isolated Qdrant tenants, preserving target order, identifiers and partial failures', async () => {
+    const backend = new QdrantBackend();
+    fetchMock.mockResolvedValueOnce(Response.json({ results: [
+        { results: [{ hash: 1, text: 'Mara', score: 0.9 }] }, { error: 'missing' },
+    ] }));
+    const hits = await backend.queryMultipleCollections(['old', 'openai:chapter', 'old'], 'Mara', 3, 0,
+        { ...settings, _collectionResolved: true, qdrant_multitenancy: true }, [1, 2]);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [path, options] = fetchMock.mock.calls[0];
+    expect(path).toMatch(/\/chunks\/query-multi$/);
+    const request = JSON.parse(options.body);
+    expect(request.queryVector).toEqual([1, 2]);
+    expect(request.targets.map(item => item.filters.sourceId)).toEqual(['old', 'openai:chapter']);
+    expect(request.targets[0].collectionId).toBe(request.targets[1].collectionId);
+    expect(hits.old.hashes).toEqual([1]);
+    expect(hits['openai:chapter']).toEqual({ hashes: [], metadata: [], error: 'missing' });
+});
+
+it('learns to use single queries on older plugin releases', async () => {
+    const backend = new StandardBackend();
+    backend.pluginAvailable = true;
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
+    for (let i = 0; i < 2; i++) {
+        const hits = await backend.queryMultipleCollections(['a', 'b'], 'home', 2, 0, { source: 'transformers' });
+        expect(Object.keys(hits).sort()).toEqual(['a', 'b']);
+    }
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/query-multi'))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/query'))).toHaveLength(4);
+});
+
+it('rediscovers Similharity after a restart without reloading the tab', async () => {
+    const backend = new StandardBackend();
+    vi.useFakeTimers();
+    try {
+        fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
+        await backend.initialize({});
+        expect(backend.pluginAvailable).toBe(false);
+        vi.advanceTimersByTime(61000);
+        expect(await backend.healthCheck()).toBe(true);
+        expect(backend.pluginAvailable).toBe(true);
+        expect(fetchMock.mock.calls.filter(([path]) => path.endsWith('/health'))).toHaveLength(2);
+    } finally {
+        vi.useRealTimers();
+    }
+});

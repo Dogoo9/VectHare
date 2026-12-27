@@ -12,12 +12,12 @@ vi.mock('../core/../../../../../script.js', () => ({
     getCurrentChatId: () => 'chat-1', chat_metadata: {},
 }));
 vi.mock('../core/../../../../utils.js', () => ({ getStringHash: vi.fn() }));
-vi.mock('../core/providers.js', () => ({ getModelField: () => null }));
 
 import { extension_settings } from '../core/../../../../extensions.js';
 import {
-    cleanupCollectionRegistry, discoverExistingCollections, getCollectionRegistry, registerCollection,
+    cleanupCollectionRegistry, discoverExistingCollections, getCollectionRegistry, registerCollection, doesChatHaveVectors,
 } from '../core/collection-loader.js';
+import { getSavedHashes } from '../core/core-vector-api.js';
 import { QdrantBackend } from '../backends/qdrant.js';
 
 describe('collection registry identity after editing', () => {
@@ -62,6 +62,31 @@ describe('collection registry identity after editing', () => {
         expect(await discoverExistingCollections({ qdrant_multitenancy: false })).toEqual([
             'qdrant:openai:separate', 'vectra:transformers:notes',
         ]);
+    });
+
+    it('does not confuse another branch or an unreadable index with an empty chat', async () => {
+        const collections = [
+            { backend: 'qdrant', source: 'openai', id: 'vecthare_chat_mara_current' },
+            { backend: 'qdrant', source: 'openai', id: 'vecthare_chat_mara_other', chunkCount: 30 },
+            { backend: 'vectra', source: 'transformers', id: 'vecthare_chat_mara_current', chunkCount: 4 },
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok', success: true, collections })));
+        getSavedHashes.mockRejectedValueOnce(new Error('offline'));
+        const { allMatches } = await doesChatHaveVectors({}, 'Mara - current RP', 'current');
+        expect(allMatches.map(row => row.chunkCount)).toEqual([4, null]);
+        expect(allMatches.every(row => row.collectionId === 'vecthare_chat_mara_current')).toBe(true);
+    });
+
+    it('keeps reconnect targets through an incomplete scan and coalesces the Standard and Vectra aliases', async () => {
+        const keys = ['qdrant:ollama:book', 'standard:transformers:notes'];
+        keys.forEach(registerCollection);
+        extension_settings.vecthare.chatSyncTargets = { book: keys[0] };
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+            status: 'ok', success: true, collections: [{ backend: 'vectra', source: 'transformers', id: 'notes' }],
+        })));
+        await discoverExistingCollections({});
+        expect(getCollectionRegistry()).toEqual(keys);
+        expect(extension_settings.vecthare.chatSyncTargets.book).toBe(keys[0]);
     });
 
     it('reuses a unique namespaced collection for bare and legacy registrations', () => {

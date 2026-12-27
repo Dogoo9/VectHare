@@ -16,6 +16,7 @@ const world_infoStub = fileURLToPath(new URL('./tests/stubs/world-info.js', impo
 export default defineConfig({
     resolve: {
         alias: [
+            { find: /^.*\/user\.js$/, replacement: fileURLToPath(new URL('./tests/stubs/user.js', import.meta.url)) },
             { find: /^.*\/extensions\.js$/, replacement: extensionsStub },
             { find: /^.*\/script\.js$/, replacement: scriptStub },
             { find: /^.*\/textgen-settings\.js$/, replacement: textgen_settingsStub },

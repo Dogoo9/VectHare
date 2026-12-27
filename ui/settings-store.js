@@ -10,6 +10,9 @@ import { extension_settings } from '../../../../extensions.js';
  * @param {object} settingsSnapshot
  */
 export function applySettingsSnapshot(settingsSnapshot) {
-    const { collections, vecthare_collection_registry, ...safeSettings } = settingsSnapshot;
+    const safeSettings = { ...settingsSnapshot };
+    delete safeSettings.collections;
+    delete safeSettings.vecthare_collection_registry;
+    delete safeSettings.chatSyncTargets;
     Object.assign(extension_settings.vecthare, safeSettings);
 }

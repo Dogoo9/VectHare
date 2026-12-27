@@ -22,6 +22,7 @@ vi.mock('../core/collection-metadata.js', async (importOriginal) => ({
     isCollectionAutoSyncEnabled: () => true,
 }));
 
+import { getSavedHashes } from '../core/core-vector-api.js';
 import { synchronizeChat } from '../core/chat-vectorization.js';
 
 const settings = { vector_backend: 'standard', source: 'openai', chunking_strategy: 'per_message', keyword_extraction_level: 'off' };
@@ -48,4 +49,43 @@ describe('synchronizeChat batching', () => {
         expect(insertVectorItems).toHaveBeenCalledTimes(3);
         expect(result).toMatchObject({ messagesProcessed: 2, chunksCreated: 1, itemsFailed: 1 });
     });
+
+    it('skips hidden, tool and duplicate messages and reconciles a partial write only once', async () => {
+        context.chat.push({ mes: 'two' }, { mes: 'hidden', is_hidden: true }, { mes: 'tool', extra: { tool_invocations: [] } });
+        insertVectorItems.mockImplementationOnce(async (_id, items) => {
+            getSavedHashes.mockResolvedValueOnce([String(items[0].hash)]);
+            throw new Error('server closed after first item');
+        });
+        expect(await synchronizeChat(settings, 2, false, true)).toMatchObject({ remaining: 0, chunksCreated: 3, itemsFailed: 0 });
+        expect(insertVectorItems.mock.calls.map(call => call[1].map(item => item.text))).toEqual([['one', 'two'], ['two'], ['three']]);
+    });
+
+    it('stops at a chat change and releases the lock for the next run', async () => {
+        insertVectorItems.mockImplementationOnce(async () => { context.chat = [{ mes: 'new' }]; });
+        expect((await synchronizeChat(settings, 1, false, true)).remaining).toBe(-1);
+        expect((await synchronizeChat(settings, 1, false, true)).chunksCreated).toBe(1);
+        expect(insertVectorItems.mock.calls.map(call => call[1][0].text)).toEqual(['one', 'new']);
+    });
+
+    it('stops retrying if an entire batch fails', async () => {
+        insertVectorItems.mockRejectedValue(new Error('offline'));
+        await expect(synchronizeChat(settings, 2, false, true)).rejects.toThrow('offline');
+        expect(insertVectorItems).toHaveBeenCalledTimes(3);
+    });
+});
+
+it('syncs only the selected registry key without registering a nested prefix', async () => {
+    const { getChatCollectionId } = await import('../core/chat-vectorization.js');
+    const { getCollectionRegistry, registerCollection, rememberChatSyncTarget } = await import('../core/collection-loader.js');
+    const id = getChatCollectionId();
+    const selected = 'qdrant:ollama:' + id;
+    registerCollection('standard:openai:' + id);
+    registerCollection(selected);
+    rememberChatSyncTarget(id, { registryKey: selected, collectionId: id, source: 'ollama', backend: 'qdrant', model: 'port' });
+    insertVectorItems.mockReset();
+    context.chat = [{ mes: 'at the lighthouse' }];
+    await synchronizeChat(settings, 1);
+    expect(insertVectorItems.mock.calls[0][0]).toBe(selected);
+    expect(insertVectorItems.mock.calls[0][2].collection_locator).toMatchObject({ backend: 'qdrant', source: 'ollama', model: 'port', collectionId: id });
+    expect(getCollectionRegistry().some(key => key.includes('qdrant:ollama:qdrant:'))).toBe(false);
 });

@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     deleteLexicalItems,
+    configureLexicalAccount,
+    completeLexicalCoverage,
+    purgeLexicalIndex,
     indexLexicalItems,
     loadLexicalIndex,
     purgeAllLexicalIndexes,
@@ -57,7 +60,7 @@ describe('collection lexical index', () => {
             get length() { return entries.size; },
         });
         indexLexicalItems('persisted', [{ hash: 1, text: 'castle' }]);
-        // Each operation reloads the JSON representation from storage.
+        // Persisted and warm-cache operations must handle the same dictionary keys.
         indexLexicalItems('persisted', [{ hash: '__proto__', text: 'constructor' }]);
         expect(loadLexicalIndex('persisted').documentCount).toBe(2);
         expect(searchLexicalIndex('persisted', 'constructor', 10)).toMatchObject([
@@ -101,4 +104,119 @@ describe('collection lexical index', () => {
         ]);
         expect(searchLexicalIndex('ties', 'equal', 10).map(result => result.hash)).toEqual([10, 20, 30]);
     });
+});
+
+describe('lexical persistence and search quality', () => {
+    let data;
+    beforeEach(() => {
+        data = new Map();
+        vi.stubGlobal('localStorage', {
+            getItem: key => data.get(key) ?? null,
+            setItem: (key, value) => data.set(key, value),
+            removeItem: key => data.delete(key),
+            key: i => [...data.keys()][i],
+            get length() { return data.size; },
+        });
+    });
+    afterEach(() => {
+        purgeAllLexicalIndexes();
+        configureLexicalAccount(() => '');
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
+    it('reuses postings on warm reads, invalidates on external edits and never serializes dense vectors', () => {
+        const first = indexLexicalItems('warm', [{ hash: 1, text: 'sapphire', vector: [0.1, 0.2] }]);
+        expect(loadLexicalIndex('warm')).toBe(first);
+        const [key, value] = [...data.entries()][0];
+        expect(value).not.toMatch(/vector|postings/);
+        data.set(key, value.replace('sapphire', 'obsidian'));
+        expect(searchLexicalIndex('warm', 'obsidian', 1)[0].hash).toBe(1);
+        expect(searchLexicalIndex('warm', 'sapphire', 1)).toEqual([]);
+        data.clear();
+        expect(loadLexicalIndex('warm').documentCount).toBe(0);
+    });
+
+    it('rebuilds old vocabulary from documents, isolates per-account snapshots and purges only the selected user', () => {
+        const oldKey = 'vecthare:lexical-index:legacy';
+        data.set(oldKey, JSON.stringify({ version: 1, documents: {
+            constructor: { hash: 'constructor', text: 'Ключ' },
+        } }));
+        let user = 'alice';
+        configureLexicalAccount(() => user);
+        expect(loadLexicalIndex('legacy').documentCount).toBe(0);
+        indexLexicalItems('legacy', [{ hash: 2, text: 'ruby' }]);
+        user = 'bob';
+        expect(loadLexicalIndex('legacy').documentCount).toBe(0);
+        indexLexicalItems('legacy', [{ hash: 3, text: 'opal' }]);
+        user = null;
+        expect(loadLexicalIndex('legacy').documentCount).toBe(0);
+        expect(data.size).toBe(3);
+        user = 'alice';
+        expect(searchLexicalIndex('legacy', 'ruby', 1)[0].hash).toBe(2);
+        purgeAllLexicalIndexes();
+        user = 'bob';
+        expect(searchLexicalIndex('legacy', 'opal', 1)[0].hash).toBe(3);
+        purgeLexicalIndex('legacy');
+        user = '';
+        expect(searchLexicalIndex('legacy', 'ключ', 1)[0].hash).toBe('constructor');
+        indexLexicalItems('legacy', [{ hash: 2, text: 'silver' }]);
+        expect(data.has(oldKey)).toBe(false);
+        expect(loadLexicalIndex('legacy').documentCount).toBe(2);
+    });
+
+    it('keeps replacements and deletions authoritative when quota prevents a write', () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        indexLexicalItems('quota', [{ hash: 1, text: 'old' }, { hash: 2, text: 'past' }]);
+        localStorage.setItem = () => { throw new Error('quota'); };
+        indexLexicalItems('quota', [{ hash: 1, text: 'current' }]);
+        expect(searchLexicalIndex('quota', 'old', 1)).toEqual([]);
+        expect(searchLexicalIndex('quota', 'current', 1)[0].hash).toBe(1);
+        deleteLexicalItems('quota', [2]);
+        expect(searchLexicalIndex('quota', 'past', 1)).toEqual([]);
+        expect(data.size).toBe(0);
+        purgeLexicalIndex('quota');
+        expect(loadLexicalIndex('quota').documentCount).toBe(0);
+    });
+
+    it('rejects duplicate coverage and keeps lengths exact across edits', () => {
+        indexLexicalItems('coverage', [{ hash: 1, text: 'brass key' }, { hash: 2, text: 'compass' }]);
+        expect(completeLexicalCoverage('coverage', [1, '1'])).toBe(false);
+        expect(completeLexicalCoverage('coverage', ['1', 2])).toBe(true);
+        indexLexicalItems('coverage', [{ hash: '1', text: 'jade' }]);
+        expect(loadLexicalIndex('coverage').totalLength).toBe(2);
+        deleteLexicalItems('coverage', ['2']);
+        expect(loadLexicalIndex('coverage').totalLength).toBe(1);
+    });
+
+    it('selects the same best scores as exhaustive sorting across ties', () => {
+        const items = Array.from({ length: 400 }, (_, n) => ({
+            hash: n, text: 'compass '.repeat(1 + n % 11) + 'desk '.repeat(n % 13),
+        }));
+        indexLexicalItems('heap', items);
+        const full = searchLexicalIndex('heap', 'compass', items.length);
+        expect(searchLexicalIndex('heap', 'compass', 5)).toEqual(full.slice(0, 5));
+        expect(searchLexicalIndex('heap', 'compass', 110)).toEqual(full.slice(0, 110));
+        expect(searchLexicalIndex('heap', 'compass', 0)).toEqual([]);
+    });
+
+    it('prioritizes ordered phrases without overcounting repeated query terms', () => {
+        indexLexicalItems('phrase', [
+            { hash: 1, text: 'Rose returned in winter.' },
+            { hash: 2, text: 'Find the winter rose.' },
+        ]);
+        const hits = text => searchLexicalIndex('phrase', text, 2);
+        expect(hits('winter rose').map(row => row.hash)).toEqual([2, 1]);
+        expect(hits('winter rose winter rose')[0]).toEqual(hits('winter rose')[0]);
+    });
+});
+
+it('keeps a stale bare index from reviving a deleted collection', () => {
+    const id = 'standard:transformers::sample';
+    indexLexicalItems('sample', [{ hash: 1, text: 'stale' }]);
+    expect(loadLexicalIndex(id, true).documentCount).toBe(1);
+    deleteLexicalItems(id, [1]);
+    expect(loadLexicalIndex(id, true).documentCount).toBe(0);
+    purgeLexicalIndex(id);
+    expect(loadLexicalIndex(id, true).documentCount).toBe(0);
 });

@@ -6,7 +6,7 @@
  * All logic is in separate modules - see project guidelines
  *
  * @author Coneja Chibi
- * @version 2.2.0-alpha
+ * @version 2.3.0-alpha
  * ============================================================================
  */
 
@@ -22,9 +22,12 @@ import { debounce } from '../../../utils.js';
 import { debounce_timeout } from '../../../constants.js';
 
 // VectHare modules - Core
-import { synchronizeChat, rearrangeChat, vectorizeAll } from './core/chat-vectorization.js';
+import { invalidateChat, synchronizeChat, rearrangeChat, vectorizeAll } from './core/chat-vectorization.js';
 import { purgeDeletedChatCollections, tagOpenChatCollections } from './core/chat-cleanup.js';
+import { embeddingBatchSize } from './core/core-vector-api.js';
 import { openSummaryIndex } from './core/summary-index.js';
+import { accountsEnabled, currentUser } from '../../../user.js';
+import { configureLexicalAccount, purgeAllLexicalIndexes } from './core/lexical-index.js';
 import { defaultSettings } from './core/default-settings.js';
 import { migrateOldEnabledKeys } from './core/collection-metadata.js';
 import { clearCollectionRegistry, discoverExistingCollections } from './core/collection-loader.js';
@@ -39,24 +42,27 @@ import { initializeDatabaseBrowser } from './ui/database-browser.js';
 import { initializeSceneMarkers, setSceneSettings } from './ui/scene-markers.js';
 import { initializeWorldInfoIntegration, beginWorldInfoScan } from './core/world-info-integration.js';
 import { pluginRequest } from './backends/similharity-backend.js';
-import { REMOVED_BACKENDS } from './backends/backend-manager.js';
+import { getBackend, REMOVED_BACKENDS } from './backends/backend-manager.js';
 import { configureLogger, logger } from './utils/logger.js';
 
 // VectHare modules - Cotton-Tales Integration
 import './core/emotion-classifier.js';
 // Runtime settings (merged with saved settings)
+configureLexicalAccount(() => accountsEnabled ? currentUser?.handle ?? null : '');
 const settings = structuredClone(defaultSettings);
 let worldInfoHookAvailable = false;
 
 // Module worker for automatic syncing
 const moduleWorker = new ModuleWorkerWrapper(async () => {
-    const result = await synchronizeChat(settings, getBatchSize());
-    // Work through a recall backlog in small steps; generation pauses it.
-    if (settings.chat_recall_enabled && result?.remaining > 0 && result.chunksCreated > 0) onChatEvent();
+    try {
+        await synchronizeChat(settings, getBatchSize(), false, settings.chat_recall_enabled === true);
+    } catch (error) {
+        console.warn('VectHare: Chat synchronization paused', error.message);
+    }
 });
 
 // Batch size based on provider
-const getBatchSize = () => ['transformers', 'ollama'].includes(settings.source) ? 1 : 5;
+const getBatchSize = () => embeddingBatchSize(settings, 16);
 
 // Chat event handler (debounced)
 const onChatEvent = debounce(async () => await moduleWorker.update(), debounce_timeout.relaxed);
@@ -65,8 +71,10 @@ const onChatEvent = debounce(async () => await moduleWorker.update(), debounce_t
  * Generation interceptor - searches and injects relevant messages
  */
 async function vecthare_rearrangeChat(chat, _contextSize, _abort, type) {
-    await rearrangeChat(chat, settings, type, worldInfoHookAvailable);
-    if (worldInfoHookAvailable) beginWorldInfoScan(type);
+    beginWorldInfoScan('quiet');
+    await rearrangeChat(chat, settings, type, worldInfoHookAvailable, {
+        onCurrent: worldInfoHookAvailable ? beginWorldInfoScan : undefined,
+    });
 }
 
 // Export to window for ST to call
@@ -96,6 +104,8 @@ async function onPurgeClick() {
     try {
         const { saveSettingsDebounced } = await import('../../../../script.js');
 
+        beginWorldInfoScan('quiet');
+        invalidateChat(settings);
         // 1. Delete entire vectors folder (requires the Similharity plugin)
         const response = await pluginRequest('/purge-all', { method: 'POST' });
         if (!response.ok) {
@@ -114,6 +124,7 @@ async function onPurgeClick() {
         Object.assign(settings, structuredClone(defaultSettings));
         Object.assign(extension_settings.vecthare, structuredClone(defaultSettings));
         clearCollectionRegistry();
+        purgeAllLexicalIndexes();
 
         // 3. Save settings
         saveSettingsDebounced();
@@ -180,6 +191,16 @@ jQuery(async () => {
     // Render UI
     renderSettings('extensions_settings2', settings, {
         onVectorizeAll: onVectorizeAllClick,
+        onSyncTargetChanged: () => {
+            beginWorldInfoScan('quiet');
+            invalidateChat(settings);
+            onChatEvent();
+        },
+        onRecallChanged: enabled => {
+            beginWorldInfoScan('quiet');
+            invalidateChat(settings);
+            if (enabled) onChatEvent();
+        },
         onPurge: onPurgeClick,
         onRunDiagnostics: onRunDiagnosticsClick
     });
@@ -205,7 +226,10 @@ jQuery(async () => {
     (async () => {
         try {
             const collections = await AsyncUtils.retry(
-                () => discoverExistingCollections(settings),
+                async () => {
+                    if (settings.vector_backend === 'qdrant') await getBackend(settings);
+                    return discoverExistingCollections(settings);
+                },
                 {
                     maxAttempts: 3,
                     delay: 2000,
@@ -230,13 +254,21 @@ jQuery(async () => {
     })();
 
     // Register event handlers
-    eventSource.on(event_types.MESSAGE_DELETED, onChatEvent);
-    eventSource.on(event_types.MESSAGE_EDITED, onChatEvent);
+    const resetChat = () => {
+        beginWorldInfoScan('quiet');
+        invalidateChat(settings);
+    };
+    const historyChanged = () => {
+        resetChat();
+        onChatEvent();
+    };
+    eventSource.on(event_types.MESSAGE_DELETED, historyChanged);
+    eventSource.on(event_types.MESSAGE_EDITED, historyChanged);
     // Run vector sync tasks on message events
     // Semantic WI injection runs after SillyTavern's keyword scan, below.
     eventSource.on(event_types.MESSAGE_SENT, onChatEvent);
     eventSource.on(event_types.MESSAGE_RECEIVED, onChatEvent);
-    eventSource.on(event_types.MESSAGE_SWIPED, onChatEvent);
+    eventSource.on(event_types.MESSAGE_SWIPED, historyChanged);
     // When a chat is deleted, remove the collections that were built from it
     const onChatDeleted = async (chatId) => {
         if (!chatId) return;
@@ -263,6 +295,7 @@ jQuery(async () => {
 
     // When chat changes, refresh UI state to match settings
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        resetChat();
         logger.debug('VectHare: Chat changed, refreshing UI state');
         refreshAutoSyncCheckbox(settings);
         tagOpenChatCollections();

@@ -5,24 +5,25 @@
  * Core logic for vectorizing chat messages and retrieving relevant context
  *
  * @author Coneja Chibi
- * @version 2.2.0-alpha
+ * @version 2.3.0-alpha
  * ============================================================================
  */
 
 import { getCurrentChatId, is_send_press, setExtensionPrompt, substituteParams, extension_prompts, extension_prompt_types } from '../../../../../script.js';
 import { getContext } from '../../../../extensions.js';
 import { getStringHash as calculateHash, waitUntilCondition } from '../../../../utils.js';
-import { extractChatKeywords, extractBM25Keywords } from './keyword-boost.js';
+import { extractChatKeywords, extractBM25Keywords, queryHasKeyword } from './keyword-boost.js';
 import { cleanText } from './text-cleaning.js';
 import {
     getSavedHashes,
     insertVectorItems,
     queryMultipleCollections,
 } from './core-vector-api.js';
+import { resolveCollectionSettings } from './collection-runtime.js';
 import { isBackendAvailable } from '../backends/backend-manager.js';
 import { applyDecayToResults, applySceneAwareDecay } from './temporal-decay.js';
 import { isChunkDisabledByScene } from './scenes.js';
-import { registerCollection, getCollectionRegistry } from './collection-loader.js';
+import { chatSyncTarget, registerCollection, getCollectionRegistry } from './collection-loader.js';
 import { tagChatCollection } from './chat-cleanup.js';
 import {
     isCollectionEnabled,
@@ -34,7 +35,8 @@ import { progressTracker } from '../ui/progress-tracker.js';
 import { buildSearchContext, filterChunksByConditions, processChunkLinks } from './conditional-activation.js';
 import { getChunkMetadata, getCollectionMeta } from './collection-metadata.js';
 import { processChunkGroups, mergeVirtualLinks } from './chunk-groups.js';
-import { createDebugData, setLastSearchDebug, addTrace, recordChunkFate } from '../ui/search-debug.js';
+import { retrievalRun } from './retrieval-run.js';
+import { clearSearchDebug, createDebugData, setLastSearchDebug, addTrace, recordChunkFate } from '../ui/search-debug.js';
 import { LRUCache } from '../utils/data-structures.js';
 import '../../../../../script.js'; // side effects only
 import { normalizeQueryDepth, EXTENSION_PROMPT_TAG, WORLD_INFO_PROMPT_TAG, HASH_CACHE_SIZE } from './constants.js';
@@ -56,7 +58,7 @@ import { pluginRequest } from '../backends/similharity-backend.js';
 const hashCache = new LRUCache(HASH_CACHE_SIZE);
 
 // Synchronization state
-let syncBlocked = false;
+let syncController = null;
 
 // Lore kept byte-identical between refreshes so the backend can reuse its prompt cache.
 let stickyLore = null;
@@ -152,17 +154,10 @@ function prepareItemsForInsertion(items) {
  * @param {object[]} messages Messages to group
  * @param {string} strategy Chunking strategy: 'per_message', 'conversation_turns', 'message_batch'
  * @param {number} batchSize Number of messages per batch (for message_batch strategy)
- * @param {string} keywordLevel Keyword extraction level: 'off', 'minimal', 'balanced', 'aggressive'
  * @returns {object[]} Grouped message items ready for chunking
  */
-function groupMessagesByStrategy(messages, strategy, batchSize = 4, keywordLevel = 'balanced') {
+function groupMessagesByStrategy(messages, strategy, batchSize = 4) {
     if (!messages.length) return [];
-
-    // Helper to extract keywords based on level
-    const getKeywords = (text) => {
-        if (keywordLevel === 'off') return [];
-        return extractBM25Keywords(text, { level: keywordLevel });
-    };
 
     switch (strategy) {
         case 'conversation_turns': {
@@ -183,7 +178,6 @@ function groupMessagesByStrategy(messages, strategy, batchSize = 4, keywordLevel
                     text: combinedText,
                     hash: getStringHash(combinedText),
                     index: messages[i].index,
-                    keywords: getKeywords(combinedText),
                     metadata: {
                         strategy: 'conversation_turns',
                         messageIds: pair.map(m => m.index),
@@ -211,7 +205,6 @@ function groupMessagesByStrategy(messages, strategy, batchSize = 4, keywordLevel
                     text: combinedText,
                     hash: getStringHash(combinedText),
                     index: batch[0].index,
-                    keywords: getKeywords(combinedText),
                     metadata: {
                         strategy: 'message_batch',
                         batchSize: batch.length,
@@ -233,7 +226,6 @@ function groupMessagesByStrategy(messages, strategy, batchSize = 4, keywordLevel
                 hash: m.hash,
                 index: m.index,
                 is_user: m.is_user,
-                keywords: getKeywords(m.text),
                 metadata: {
                     strategy: 'per_message',
                     messageId: m.index,
@@ -288,15 +280,13 @@ export function filterManuallyDisabledChunks(chunks) {
 function chunkKeywordMatches(chunk, textLower, extracted = new Set()) {
     const storedKeywords = getChunkMetadata(chunk.hash, chunk.collectionId)?.keywords;
     const rawKeywords = storedKeywords ?? chunk.metadata?.keywords ?? chunk.keywords ?? [];
+    if (!Array.isArray(rawKeywords)) return [];
     return rawKeywords
-        .filter(keyword => typeof keyword !== 'object' || keyword.enabled !== false)
-        .map(keyword => (typeof keyword === 'object' ? keyword.text : keyword)?.trim().toLowerCase())
-        .filter(Boolean)
-        .filter(keyword => {
-            if (extracted.has(keyword)) return true;
-            const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').test(textLower);
-        });
+        .filter(keyword => keyword && keyword.enabled !== false)
+        .map(keyword => typeof keyword === 'string' ? keyword : keyword.text)
+        .filter(text => typeof text === 'string')
+        .map(text => text.trim().normalize('NFKC').toLowerCase())
+        .filter(keyword => keyword && (extracted.has(keyword) || queryHasKeyword(textLower, keyword)));
 }
 
 /**
@@ -304,7 +294,7 @@ function chunkKeywordMatches(chunk, textLower, extracted = new Set()) {
  * behind entries named in the current messages.
  */
 export function markMemoryKeywordMatches(chunks, memoryText, threshold = 0) {
-    const memoryLower = String(memoryText || '').toLowerCase();
+    const memoryLower = String(memoryText || '').normalize('NFKC').toLowerCase();
     if (!memoryLower) return 0;
     let matchedCount = 0;
     for (const chunk of chunks) {
@@ -317,7 +307,7 @@ export function markMemoryKeywordMatches(chunks, memoryText, threshold = 0) {
 }
 
 export function promoteKeywordMatches(chunks, queryText, extractedKeywords = []) {
-    const queryLower = String(queryText || '').toLowerCase();
+    const queryLower = String(queryText || '').normalize('NFKC').toLowerCase();
     const extracted = new Set(extractedKeywords.map(keyword =>
         (typeof keyword === 'object' ? keyword?.text : keyword)?.toLowerCase(),
     ).filter(Boolean));
@@ -426,7 +416,7 @@ async function rerankWithBananaBread(query, chunks, settings) {
     const documents = chunks.map(c => c.text);
 
     try {
-        const response = await pluginRequest('/rerank', { body: {
+        const response = await pluginRequest('/rerank', { signal: settings.embedding_signal, body: {
                 apiUrl,
                 apiKey: settings.bananabread_api_key || '', // Include API key for authentication
                 query,
@@ -475,11 +465,15 @@ async function rerankWithBananaBread(query, chunks, settings) {
  * @param {number} batchSize Number of messages to process per call
  * @param {boolean} bypassAutoSync Allow an explicit/manual vectorization to run
  * even when automatic synchronization is disabled
+ * @param {boolean} drain Process the entire snapshot in bounded batches
  * @returns {Promise<object>} Progress info
  */
-export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = false) {
+export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = false, drain = false) {
+    const chatId = getCurrentChatId();
+    const { chat, chatMetadata } = getContext();
+    const stopped = { remaining: -1, messagesProcessed: 0, chunksCreated: 0 };
     // Build proper collection ID using chat UUID first
-    const collectionId = getChatCollectionId();
+    const collectionId = chatSyncTarget(getChatCollectionId());
     if (!collectionId) {
         return { remaining: -1, messagesProcessed: 0, chunksCreated: 0 };
     }
@@ -497,121 +491,118 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
         return { remaining: 0, messagesProcessed: 0, chunksCreated: 0 };
     }
 
+    const current = () => {
+        const ctx = getContext();
+        return chatId && chatId === getCurrentChatId() && chat === ctx.chat && chatMetadata === ctx.chatMetadata;
+    };
+    if (!Array.isArray(chat) || !current()) return stopped;
     try {
-        await waitUntilCondition(() => !syncBlocked && !is_send_press, 1000);
+        await waitUntilCondition(() => !syncController && !is_send_press, 1000);
     } catch {
-        // Another sync is still running (or a generation is in progress).
-        // Do NOT clear syncBlocked here: it belongs to the running sync, and
-        // clearing it would let a third caller start a concurrent sync.
-        return { remaining: -1, messagesProcessed: 0, chunksCreated: 0 };
+        return stopped;
     }
-
+    // Two waiters can resume together. Only the owner releases the lock.
+    if (syncController || is_send_press || !current()) return stopped;
+    const controller = syncController = new AbortController();
+    const canContinue = () => current() && !controller.signal.aborted && !is_send_press;
     try {
-        syncBlocked = true;
-        const context = getContext();
-
-        if (!getCurrentChatId() || !Array.isArray(context.chat)) {
-            return { remaining: -1, messagesProcessed: 0, chunksCreated: 0 };
+        // Resolve once, before registration can change how a bare name is routed.
+        const options = resolveCollectionSettings(collectionId, { ...settings, embedding_signal: controller.signal });
+        // A single snapshot per run. Old backends can serialize hashes as strings.
+        const seen = new Set((await getSavedHashes(collectionId, options)).map(String));
+        if (!canContinue()) return stopped;
+        const locator = options.collection_locator;
+        const registryKey = `${locator?.backend || options.vector_backend || 'standard'}:${locator?.source || options.source || 'transformers'}:${parseRegistryKey(collectionId).collectionId}`;
+        if (seen.size) tagChatCollection(registryKey);
+        const strategy = chatRecall ? 'per_message' : (options.chunking_strategy || 'per_message');
+        const messages = [];
+        for (let index = 0; index < chat.length; index++) {
+            const msg = chat[index];
+            if (!canIndexMessage(msg)) continue;
+            const raw = getTextWithoutAttachments(msg);
+            if (!raw) continue;
+            const expanded = String(substituteParams(raw));
+            const hash = getStringHash(expanded);
+            if (strategy === 'per_message' && seen.has(String(hash))) continue;
+            const text = cleanText(expanded);
+            if (text.trim()) messages.push({ text, hash, index, is_user: msg.is_user });
         }
-
-        // NOTE: Registration happens AFTER first successful insert to prevent ghosts
-        let isRegistered = false;
-
-        // Step 1: What's already vectorized? (source of truth = DB)
-        const existingHashes = new Set(await getSavedHashes(collectionId, settings));
-        const registryKey = `${settings.vector_backend || 'standard'}:${settings.source || 'transformers'}:${collectionId}`;
-        if (existingHashes.size > 0) tagChatCollection(registryKey);
-
-        // Step 2: Build list of messages NOT in DB
-        // Recall maps each hit back to one message; grouped chunks cannot do that.
-        const strategy = chatRecall ? 'per_message' : (settings.chunking_strategy || 'per_message');
-        const strategyBatchSize = settings.batch_size || 4;
-
-        // Collect all non-system messages with their data. Messages Summaryception
-        // hid are still real history, so they stay searchable.
-        // PERF: Use index from loop instead of indexOf() to avoid O(n²)
-        const allMessages = [];
-        for (let i = 0; i < context.chat.length; i++) {
-            const msg = context.chat[i];
-            if (msg.is_system && !msg.extra?.sc_ghosted) continue;
-            // Apply text cleaning to remove HTML tags, metadata blocks, etc.
-            const rawText = String(substituteParams(msg.mes));
-            const text = cleanText(rawText);
-            if (!text.trim()) continue; // An empty item can only fail and stall the backlog.
-            allMessages.push({
-                text,
-                hash: getStringHash(substituteParams(getTextWithoutAttachments(msg))),
-                index: i,
-                is_user: msg.is_user
-            });
-        }
-
-        // Group messages according to strategy
-        const keywordLevel = settings.keyword_extraction_level || 'balanced';
-        const groupedItems = groupMessagesByStrategy(allMessages, strategy, strategyBatchSize, keywordLevel);
-
-        // Filter out already vectorized items (by their grouped hash)
-        const pending = groupedItems.filter(item => !existingHashes.has(item.hash));
-        if (pending.length === 0) {
-            return { remaining: 0, messagesProcessed: 0, chunksCreated: 0 };
-        }
-
-        // Step 3: Insert the next batch in a single call so the embedding
-        // provider receives one request instead of one per message.
-        const batch = pending.slice(0, batchSize);
-        const label = strategy === 'per_message' ? 'Message' : 'Group';
+        const groupSize = Math.max(1, Math.trunc(options.batch_size) || 4);
+        const pending = groupMessagesByStrategy(messages, strategy, groupSize).filter(item => {
+            const key = String(item.hash);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
+        const size = Math.max(1, Math.trunc(batchSize) || 1);
+        const level = options.keyword_extraction_level || 'balanced';
         let chunksCreated = 0;
         let itemsFailed = 0;
-
-        const insert = async (items) => {
-            await insertVectorItems(collectionId, prepareItemsForInsertion(items), settings, (embedded, total) => {
-                progressTracker.updateEmbeddingProgress(embedded, total);
-                progressTracker.updateCurrentItem(`${label}s ${embedded}/${total}`);
+        let messagesProcessed = 0;
+        const insert = async items => {
+            await insertVectorItems(collectionId, prepareItemsForInsertion(items), options, (embedded, total) => {
+                if (bypassAutoSync && canContinue()) progressTracker.updateEmbeddingProgress(embedded, total);
             });
             chunksCreated += items.length;
-            if (!isRegistered) {
-                // Register only after a successful insert (prevents ghost collections)
+        };
+        const recordFirstWrite = () => {
+            if (current()) {
                 registerCollection(registryKey);
                 tagChatCollection(registryKey);
-                isRegistered = true;
             }
         };
-
-        try {
-            await insert(batch);
-        } catch (batchError) {
-            // Retry one by one so a single bad item does not block the rest.
-            console.warn(`VectHare: Batch insert failed (${batchError.message}); retrying items individually`);
+        for (let start = 0; start < pending.length; start += size) {
+            if (!canContinue()) return stopped;
+            const batch = pending.slice(start, start + size);
             for (const item of batch) {
-                try {
-                    await insert([item]);
-                } catch (itemError) {
-                    console.warn(`VectHare: Failed to process item (hash: ${item.hash}, index: ${item.index}):`, itemError.message);
-                    itemsFailed++;
-                }
+                item.keywords = level === 'off' ? [] : extractBM25Keywords(item.text, { level, settings: options });
             }
+            const previous = chunksCreated;
+            try {
+                await insert(batch);
+            } catch (error) {
+                if (!canContinue()) return stopped;
+                if (batch.length === 1) throw error;
+                // A transport error may have happened after a partial write.
+                // Reconcile once before isolating a bad item in the batch.
+                const saved = new Set((await getSavedHashes(collectionId, options)).map(String));
+                for (const item of batch) {
+                    if (!canContinue()) return stopped;
+                    if (saved.has(String(item.hash))) {
+                        chunksCreated++;
+                        continue;
+                    }
+                    try {
+                        await insert([item]);
+                    } catch (cause) {
+                        if (!canContinue()) return stopped;
+                        itemsFailed++;
+                        console.warn('VectHare: Could not index message', item.index, cause.message);
+                    }
+                }
+                if (previous === chunksCreated) throw error;
+            }
+            if (previous === 0 && chunksCreated) recordFirstWrite();
+            messagesProcessed += batch.length;
+            if (!canContinue()) return stopped;
+            if (bypassAutoSync) {
+                progressTracker.updateProgress(messagesProcessed, 'Vectorizing chat');
+                progressTracker.updateChunks(chunksCreated);
+            }
+            if (!drain) break;
         }
-        const itemsProcessed = batch.length;
-        const remaining = pending.length - batch.length;
-
-        progressTracker.updateCurrentItem(null);
-
-        if (itemsFailed > 0) {
-            console.warn(`VectHare: Sync completed with ${itemsFailed} failed items out of ${itemsProcessed}`);
-        }
-
-        return {
-            remaining,
-            messagesProcessed: itemsProcessed,
-            chunksCreated,
-            itemsFailed
-        };
+        return { remaining: pending.length - messagesProcessed, messagesProcessed, chunksCreated, itemsFailed };
     } catch (error) {
-        console.error('VectHare: Sync failed', error);
+        if (!current() || controller.signal.aborted) return stopped;
         throw error;
     } finally {
-        syncBlocked = false;
+        syncController = null;
     }
+}
+
+function canIndexMessage(msg) {
+    return !!msg?.mes && !msg.is_hidden && !msg.extra?.tool_invocations
+        && (!msg.is_system || msg.extra?.sc_ghosted === true);
 }
 
 // ============================================================================
@@ -627,16 +618,21 @@ export async function synchronizeChat(settings, batchSize = 5, bypassAutoSync = 
  * @returns {string[]} Array of collection IDs to query
  */
 function gatherCollectionsToQuery(settings) {
-    const chatCollectionId = getChatCollectionId();
+    const chatCollectionId = chatSyncTarget(getChatCollectionId());
     const currentChatId = getCurrentChatId();
     const chatPolicy = getChatCollectionPolicy(currentChatId);
-    const collectionsToQuery = [];
+    const collectionsToQuery = new Set();
+    const qualified = new Set();
+    const include = id => {
+        const { backend, collectionId } = parseRegistryKey(id);
+        if (backend) qualified.add(collectionId);
+        collectionsToQuery.add(id);
+    };
 
-    // Include chat collection if it's enabled AND we have a valid collection ID
-    // Uses per-collection enabled state, not global enabled_chats
-    if (chatCollectionId && isCollectionEnabled(chatCollectionId)) {
-        collectionsToQuery.push(chatCollectionId);
-    }
+    // A chat with multiple physical copies may not have a selected
+    // destination yet. Its ambiguity must not suppress independent lore.
+    const bareChatId = parseRegistryKey(chatCollectionId).collectionId;
+    if (chatCollectionId && chatSearchEnabled(chatCollectionId)) include(chatCollectionId);
 
     // Get all other registered collections that are enabled
     const registry = getCollectionRegistry();
@@ -646,7 +642,7 @@ function gatherCollectionsToQuery(settings) {
         const collectionId = parsedKey.collectionId;
 
         // Skip if this is the current chat collection (already handled above)
-        if (collectionId === chatCollectionId) {
+        if (collectionId === bareChatId) {
             continue;
         }
 
@@ -654,50 +650,48 @@ function gatherCollectionsToQuery(settings) {
         // metadata across bare-id/registry-key/legacy forms internally, so the bare
         // collectionId works for both the enabled check and the actual query.
         if (isCollectionEnabled(registryKey)) {
-            collectionsToQuery.push(registryKey);
+            include(registryKey);
         }
     }
 
     // Add explicitly selected/forced collections for this chat. These bypass
     // trigger/condition activation later, but still respect disabled state here.
     for (const selectedId of chatPolicy.selectedCollections || []) {
-        const alreadyIncluded = collectionsToQuery.some(id => {
-            const parsedExisting = parseRegistryKey(id);
-            const parsedSelected = parseRegistryKey(selectedId);
-            return id === selectedId || parsedExisting.collectionId === parsedSelected.collectionId;
-        });
-
-        if (!alreadyIncluded && isCollectionEnabled(selectedId)) {
-            collectionsToQuery.push(selectedId);
-        }
+        if (!collectionsToQuery.has(selectedId) && isCollectionEnabled(selectedId)) include(selectedId);
     }
 
-    // Discovered registry keys and legacy/edit-created aliases may resolve to
-    // the same API ID. Query that collection once even before registry cleanup.
-    const ids = [...new Set(collectionsToQuery)];
-    const deduplicated = ids.filter(id => {
+    // Prefer qualified names over bare aliases without collapsing different
+    // stores that happen to have the same physical collection name.
+    const deduplicated = [...collectionsToQuery].filter(id => {
         const parsed = parseRegistryKey(id);
-        return parsed.backend || !ids.some(other => {
-            const candidate = parseRegistryKey(other);
-            return candidate.backend && candidate.collectionId === parsed.collectionId;
-        });
+        return parsed.backend || !qualified.has(parsed.collectionId);
     });
     return withChatRecallCollection(applyChatCollectionPolicy(deduplicated, currentChatId), settings);
 }
 
+function chatSearchEnabled(id) {
+    try {
+        return isCollectionEnabled(id);
+    } catch (error) {
+        logger.debug('VectHare: Could not resolve the current chat collection', error.message);
+        return false;
+    }
+}
+
 /** Adds the current chat's collection when chat recall is on. */
 function withChatRecallCollection(collectionIds, settings) {
-    const chatCollectionId = settings.chat_recall_enabled === true ? getChatCollectionId() : null;
-    if (!chatCollectionId || !isCollectionEnabled(chatCollectionId)
-        || collectionIds.some(id => parseRegistryKey(id).collectionId === chatCollectionId)) {
+    const chatCollectionId = settings.chat_recall_enabled === true ? chatSyncTarget(getChatCollectionId()) : null;
+    const bare = parseRegistryKey(chatCollectionId).collectionId;
+    if (!chatCollectionId || !chatSearchEnabled(chatCollectionId)
+        || collectionIds.some(id => parseRegistryKey(id).collectionId === bare)) {
         return collectionIds;
     }
     return [...collectionIds, chatCollectionId];
 }
 
 function isCurrentChatCollection(collectionId) {
-    const chatCollectionId = getChatCollectionId();
-    return !!chatCollectionId && parseRegistryKey(collectionId).collectionId === chatCollectionId;
+    const chatCollectionId = chatSyncTarget(getChatCollectionId());
+    return !!chatCollectionId && parseRegistryKey(collectionId).collectionId === parseRegistryKey(chatCollectionId).collectionId;
 }
 
 /** Hits recall handles: this chat's own messages. Other chats' hits stay ordinary results. */
@@ -718,7 +712,7 @@ function isChatChunk(chunk) {
  * @returns {string[]} Distinct non-empty query texts
  */
 export function buildSearchQueries(chat, settings, memoryText = '') {
-    const visible = chat.filter(x => !x.is_system && x.mes);
+    const visible = chat.filter(x => !x.is_system && canIndexMessage(x));
     const latestUser = visible.findLast(x => x.is_user);
     const latestReply = visible.findLast(x => !x.is_user);
     const tailChars = Math.max(0, Math.trunc(settings.query_tail_chars ?? 600));
@@ -730,31 +724,49 @@ export function buildSearchQueries(chat, settings, memoryText = '') {
     return [...new Set(queries.filter(Boolean))];
 }
 
-/**
- * The newest part of the memory Summaryception registered for this prompt. Its
- * block is chronological, so the end is the most recent story.
- */
+// Summaryception 6 puts the current scene first. Its pinned notes and
+// quoted history are not search terms and need not leave the prompt.
+function summaryContext() {
+    const memory = String(extension_prompts?.summaryception?.value || '').trim();
+    if (!memory.startsWith('[Roleplay memory.')) return { story: memory, legacy: true, history: '' };
+    const [current, history = ''] = memory.split('\nEarlier evidence, oldest first. Past conditions may have changed.\n', 2);
+    const heading = /^Story(?: through #\d+)?\n(?=## )/m.exec(current);
+    return { story: heading ? current.slice(heading.index + heading[0].length).trim() : '', legacy: false, history };
+}
+
 export function readSummaryMemory(settings) {
     const limit = Math.max(0, Math.trunc(settings.summary_context_chars ?? 1500));
-    const memory = String(extension_prompts?.summaryception?.value || '').trim();
-    if (!limit || !memory) return '';
-    if (memory.length <= limit) return memory;
-    const tail = memory.slice(-limit);
+    if (!limit) return '';
+    const { story, legacy } = summaryContext();
+    if (story.length <= limit) return story;
+    if (!legacy) return story.slice(0, limit).trim();
+    // Older chronological summaries put recent events last.
+    const tail = story.slice(-limit);
     const lineStart = tail.indexOf('\n');
     return (lineStart >= 0 ? tail.slice(lineStart + 1) : tail).trim();
 }
 
-/** All memory Summaryception registered, so characters stay known after their messages are hidden. */
 export function readSummaryKeywordText(settings) {
     if (Math.trunc(settings.summary_context_chars ?? 1500) <= 0) return '';
-    return String(extension_prompts?.summaryception?.value || '');
+    return summaryContext().story;
+}
+
+function quotedOriginals() {
+    const quoted = new Map();
+    for (const match of summaryContext().history.matchAll(/^Original #(\d+) · (".*")$/gm)) {
+        try {
+            const quote = JSON.parse(match[2]);
+            if (typeof quote === 'string') quoted.set(Number(match[1]), quote.replaceAll('{\u200b{', '{{'));
+        } catch { /* Incomplete quote. Keep the original eligible. */ }
+    }
+    return quoted;
 }
 
 /** Text that exact entry keywords are matched against. */
 export function buildKeywordScanText(chat, settings) {
     const depth = Math.max(0, Math.trunc(settings.keyword_scan_messages ?? 20));
     if (depth === 0) return '';
-    return chat.filter(x => !x.is_system && x.mes).slice(-depth).map(x => substituteParams(x.mes)).join('\n');
+    return chat.filter(x => !x.is_system && canIndexMessage(x)).slice(-depth).map(x => substituteParams(x.mes)).join('\n');
 }
 
 /** Keeps each chunk's best-scoring hit per collection across several searches. */
@@ -768,7 +780,7 @@ function mergeBestQueryResults(resultMaps, collectionIds) {
             result.hashes.forEach((hash, idx) => {
                 const meta = result.metadata[idx];
                 const rank = meta.score ?? meta.bm25Score ?? 0;
-                if (!best.has(hash) || rank > best.get(hash).rank) best.set(hash, { hash, meta, rank });
+                if (!best.has(String(hash)) || rank > best.get(String(hash)).rank) best.set(String(hash), { hash, meta, rank });
             });
         }
         const rows = [...best.values()].sort((a, b) => b.rank - a.rank);
@@ -787,7 +799,8 @@ function mergeBestQueryResults(resultMaps, collectionIds) {
  * @returns {Promise<object[]>} Array of chunk objects with scores
  */
 export async function queryAndMergeCollections(activeCollections, queryText, settings, chat, debugData) {
-    activeCollections = [...new Set(activeCollections)];
+    const activeSet = new Set(activeCollections);
+    activeCollections = [...activeSet];
     const totalStart = performance.now();
     let chunksForVisualizer = [];
     const collectionResultLists = [];
@@ -796,23 +809,26 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
     // tiny prefix before conditions, thresholds, and fusion could run.
     const { candidateK, candidateKMax } = resolveRetrievalBudgets(settings);
 
-    // PERF: Build hash-to-message Map once for O(1) lookups instead of O(n) find() per chunk
-    const chatHashMap = new Map();
-    for (const msg of chat) {
-        if (msg.mes) {
-            const hash = getStringHash(substituteParams(getTextWithoutAttachments(msg)));
-            if (!chatHashMap.has(hash)) {
-                chatHashMap.set(hash, msg);
+    // Most backends include text. Only scan the prompt for legacy rows.
+    let chatHashMap;
+    const lookupMessage = hash => {
+        if (!chatHashMap) {
+            chatHashMap = new Map();
+            for (const msg of chat) {
+                if (!canIndexMessage(msg)) continue;
+                const key = String(getStringHash(substituteParams(getTextWithoutAttachments(msg))));
+                if (!chatHashMap.has(key)) chatHashMap.set(key, msg);
             }
         }
-    }
+        return chatHashMap.get(String(hash));
+    };
 
     const backendStart = performance.now();
     // A query is a string searched in every collection, or { text, collections }
     // searched only in the listed ones.
     const queries = (Array.isArray(queryText) ? queryText : [queryText])
         .map(query => typeof query === 'string' ? { text: query, collections: activeCollections } : query)
-        .map(query => ({ ...query, collections: query.collections.filter(id => activeCollections.includes(id)) }))
+        .map(query => ({ ...query, collections: query.collections.filter(id => activeSet.has(id)) }))
         .filter(query => query.collections.length > 0);
     // Threshold locally after keyword promotion. Applying it in the backend
     // would discard low-vector-score keyword hits before they can be promoted
@@ -820,6 +836,7 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
     const outcomes = await Promise.allSettled(queries.map(query => queryMultipleCollections(
         query.collections, query.text, candidateK, 0, settings,
     )));
+    settings.embedding_signal?.throwIfAborted();
     const resultMaps = outcomes.filter(outcome => outcome.status === 'fulfilled').map(outcome => outcome.value);
     let resultMap;
     if (resultMaps.length === 0) {
@@ -868,10 +885,9 @@ export async function queryAndMergeCollections(activeCollections, queryText, set
                 let textSource = 'metadata';
 
                 // Fallback: try to find in chat messages if not in metadata
-                // PERF: Use pre-built Map for O(1) lookup instead of O(n) find()
                 if (!text) {
-                    const chatMessage = chatHashMap.get(hash);
-                    text = chatMessage ? substituteParams(chatMessage.mes) : '(text not found)';
+                    const chatMessage = lookupMessage(hash);
+                    text = chatMessage ? substituteParams(getTextWithoutAttachments(chatMessage)) : '(text not found)';
                     textSource = chatMessage ? 'chat_lookup' : 'not_found';
 
                     // Debug: Log when text is not found
@@ -1536,14 +1552,14 @@ export function deduplicateChunks(chunks, chat, settings, debugData) {
 
     const visibleHashes = new Set();
     for (const msg of recentMessages) {
-        if (msg?.mes) visibleHashes.add(getStringHash(substituteParams(getTextWithoutAttachments(msg))));
+        if (msg?.mes) visibleHashes.add(String(getStringHash(substituteParams(getTextWithoutAttachments(msg)))));
     }
 
     const isVisible = (chunk) => {
-        if (visibleHashes.has(chunk.hash)) return true;
+        if (visibleHashes.has(String(chunk.hash))) return true;
         const messageHashes = chunk.metadata?.messageHashes;
         return Array.isArray(messageHashes) && messageHashes.length > 0
-            && messageHashes.every(hash => visibleHashes.has(hash));
+            && messageHashes.every(hash => visibleHashes.has(String(hash)));
     };
 
     const toInject = [];
@@ -1721,7 +1737,7 @@ function injectChunksIntoPrompt(chunksToInject, settings, debugData) {
 
     // If all chunks go to the same position, use the simple single-injection path
     if (positionGroups.size === 1) {
-        const [_, group] = [...positionGroups.entries()][0];
+        const group = positionGroups.values().next().value;
         const insertedText = buildNestedInjectionText(group.chunks, settings);
 
         logger.debug(`[VectHare Injection Control] Single position injection: position="${group.position}", depth=${group.depth}, chunks=${group.chunks.length}, textLength=${insertedText.length}`);
@@ -1828,13 +1844,24 @@ function injectChunksIntoPrompt(chunksToInject, settings, debugData) {
  * live chat, so edited or swiped-away versions can never be injected.
  */
 export function selectRecallChunks(chunks, visibleChat, settings, fullChat = getContext().chat ?? visibleChat, onSkip) {
-    const messageHash = msg => getStringHash(substituteParams(getTextWithoutAttachments(msg)));
-    const visibleHashes = new Set(visibleChat.filter(msg => msg?.mes).map(messageHash));
+    if (!chunks.length) return [];
+    const messageHash = msg => String(getStringHash(substituteParams(getTextWithoutAttachments(msg))));
+    const visibleHashes = new Set();
+    const visibleExtras = new Set();
+    for (const msg of visibleChat) {
+        if (msg?.mes) visibleHashes.add(messageHash(msg));
+        // ST applies prompt regexes to shallow copies. Their text can
+        // change, but the extra object still identifies a visible source.
+        if (msg?.extra) visibleExtras.add(msg.extra);
+    }
+    const candidates = new Set(chunks.map(chunk => String(chunk.hash)));
+    const quoted = quotedOriginals();
     const hiddenByHash = new Map();
     fullChat.forEach((msg, index) => {
-        if (!msg?.mes || (msg.is_system && !msg.extra?.sc_ghosted)) return;
+        if (!canIndexMessage(msg) || visibleExtras.has(msg.extra)) return;
+        if (settings.swipeTarget === msg || quoted.get(index)?.endsWith(': ' + msg.mes.trim())) return;
         const hash = messageHash(msg);
-        if (!visibleHashes.has(hash) && !hiddenByHash.has(String(hash))) hiddenByHash.set(String(hash), { msg, index });
+        if (candidates.has(hash) && !visibleHashes.has(hash) && !hiddenByHash.has(hash)) hiddenByHash.set(hash, { msg, index });
     });
 
     const limit = Math.max(0, Math.trunc(settings.chat_recall_k ?? 3));
@@ -1851,7 +1878,7 @@ export function selectRecallChunks(chunks, visibleChat, settings, fullChat = get
             onSkip?.(chunk, 'recallSource');
             continue;
         }
-        const text = `[Recalled from earlier in this chat — message ${source.index}]\n${substituteParams(source.msg.mes).trim()}`;
+        const text = `[Recalled from earlier in this chat — message ${source.index}]\n${substituteParams(getTextWithoutAttachments(source.msg)).trim()}`;
         if (text.length > remainingChars) {
             onSkip?.(chunk, 'recallChars', `Needs ${text.length} characters, ${remainingChars} remaining`);
             continue;
@@ -1881,6 +1908,8 @@ function resolveStickyLore(selected, settings, finalK, activeCollections) {
         settings.rag_context, settings.rag_xml_tag,
         normalizeQueryDepth(settings.query), settings.query_tail_chars, settings.keyword_scan_messages, settings.embedding_query_prefix,
         settings.summary_context_chars, settings.lore_max_tokens,
+        settings.source, settings.vector_backend, settings.hybrid_search_enabled, settings.hybrid_fusion_method,
+        settings.keyword_scoring_method, settings.temporal_decay?.enabled, settings.chat_recall_enabled,
         Object.keys(dedupDefaults).map(key => settings[key] ?? dedupDefaults[key]),
     ]);
     // Counting user messages leaves swipes and regenerates out of the age.
@@ -1998,25 +2027,51 @@ function injectInChatBlock(tag, text) {
  * @param {object} settings VectHare settings
  * @param {string} type Generation type
  * @param {boolean} worldInfoHookAvailable Whether the host supplies a separate World Info scan
+ * @param {object} options Generation lifecycle callbacks
  */
-export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable = false) {
+export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable = false, { onCurrent } = {}) {
+    const completed = await retrieval.run(async (signal, current) => {
+        const options = { ...settings, embedding_signal: signal, native_score_threshold: settings.score_threshold ?? 0 };
+        if (type === 'swipe') options.swipeTarget = getContext().chat?.at(-1);
+        await retrieveForPrompt(chat, options, type, worldInfoHookAvailable, current);
+    });
+    if (completed) onCurrent?.(type);
+}
+
+const retrieval = retrievalRun('Chat retrieval');
+
+function clearPromptBlocks(settings) {
+    // Clear all prompts before early returns. A previous turn may have
+    // used many more position/depth combinations, or the host may skip WI.
+    setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
+    setExtensionPrompt(WORLD_INFO_PROMPT_TAG, '', settings.position, settings.depth, false);
+    for (const tag of Object.keys(extension_prompts)) {
+        if (tag.startsWith(`${EXTENSION_PROMPT_TAG}_pos`)) {
+            setExtensionPrompt(tag, '', 0, 0, false);
+        }
+    }
+    injectInChatBlock(DELTA_PROMPT_TAG, '');
+    injectInChatBlock(RECALL_PROMPT_TAG, '');
+}
+
+/** Invalidate prompt and index work when history is rewritten or replaced. */
+export function invalidateChat(settings) {
+    syncController?.abort();
+    retrieval.cancel();
+    resetStickyLore();
+    clearPromptBlocks(settings);
+    clearSearchDebug();
+    window.VectHare_LastSearch = null;
+    window.VectHare_ActivationHistory = {};
+}
+
+async function retrieveForPrompt(chat, settings, type, worldInfoHookAvailable, current) {
     configureLogger({ level: settings.log_level || 'info', content: settings.log_content === true });
     const retrievalStarted = performance.now();
     logger.debug('Retrieval started', { type, chatLength: chat?.length || 0 });
 
     try {
-        // Clear all prompts before early returns. A previous turn may have
-        // used many more position/depth combinations, or the host may skip WI.
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', settings.position, settings.depth, false);
-        setExtensionPrompt(WORLD_INFO_PROMPT_TAG, '', settings.position, settings.depth, false);
-        for (const tag of Object.keys(extension_prompts)) {
-            if (tag.startsWith(`${EXTENSION_PROMPT_TAG}_pos`)) {
-                setExtensionPrompt(tag, '', 0, 0, false);
-            }
-        }
-        injectInChatBlock(DELTA_PROMPT_TAG, '');
-        injectInChatBlock(RECALL_PROMPT_TAG, '');
-
+        clearPromptBlocks(settings);
         if (type === 'quiet') {
             logger.debug('VectHare: Skipping quiet prompt');
             return;
@@ -2058,6 +2113,7 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         const keywordScanText = buildKeywordScanText(chat, settings);
         const queryKeywords = extractChatKeywords(keywordScanText, {
             level: extractionLevel,
+            settings,
             baseWeight: settings.keyword_boost_base_weight || 1.5
         });
         const queryKeywordTexts = queryKeywords.map(kw => kw.text.toLowerCase());
@@ -2071,13 +2127,14 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
             currentCharacter: getContext().name2 || null,
             activeLorebookEntries: [],
             currentChatId: getCurrentChatId(),
-            currentCharacterId: getContext().characterId || null,
+            currentCharacterId: getContext().characterId ?? null,
             collectionDecisions
         });
         searchContext.collectionDecisions = collectionDecisions;
         // Evaluate exclusivity before routing lorebooks to the WI scan. Querying
         // them again here would bypass their caps and duplicate prompt entries.
         const activated = await filterActiveCollections(collectionsToQuery, searchContext);
+        if (!current()) return;
         const regular = worldInfoHookAvailable && settings.enabled_world_info
             ? activated.filter(id => parseCollectionId(parseRegistryKey(id).collectionId).type !== 'lorebook')
             : activated;
@@ -2126,12 +2183,14 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
             { text: memoryText, collections: activeCollections.filter(id => !isCurrentChatCollection(id)) },
         ] : turnQueries;
         let chunks = await queryAndMergeCollections(activeCollections, queryPlan, settings, chat, debugData);
+        if (!current()) return;
         const backendLatencyMs = performance.now() - backendStarted;
         const candidatesRetrieved = chunks.length;
 
         // Respect explicit entry state and activation conditions before keyword
         // promotion. A keyword can force relevance, but cannot enable an entry.
         chunks = await applyConditionsStage(chunks, chat, settings, debugData);
+        if (!current()) return;
         debugData.stages.afterConditions = [...chunks];
         debugData.stats.afterConditions = chunks.length;
 
@@ -2174,6 +2233,7 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         // === STAGE 4.5: Expand summary chunks to parent chunks (dual-vector) ===
         const chunksBeforeExpansion = chunks.length;
         chunks = await expandSummaryChunks(chunks, activeCollections, settings, debugData);
+        if (!current()) return;
         if (chunks.length !== chunksBeforeExpansion || chunks.some(c => c.expandedFromSummary)) {
             const expandedCount = chunks.filter(c => c.expandedFromSummary).length;
             logger.debug(`VectHare: Expanded ${expandedCount} summary chunks to parent text`);
@@ -2193,6 +2253,7 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
 
         // === STAGE 8.5: Chunk Groups and Links ===
         chunks = await applyGroupsAndLinksStage(chunks, activeCollections, settings, debugData);
+        if (!current()) return;
         debugData.stages.afterGroups = [...chunks];
         debugData.stats.afterGroups = chunks.length;
 
@@ -2210,6 +2271,7 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
             });
             const rerankerStarted = performance.now();
             const reranked = await rerankWithBananaBread(queryText, rerankCandidates, settings);
+            if (!current()) return;
             rerankerLatencyMs = performance.now() - rerankerStarted;
             chunks = [...reranked, ...chunks.slice(rerankK)];
             debugData.stages.afterRerank = [...chunks];
@@ -2313,6 +2375,7 @@ export async function rearrangeChat(chat, settings, type, worldInfoHookAvailable
         logger.info('Retrieval complete', { ...debugData.timings, collectionsSearched: activeCollections.length, candidatesRetrieved, candidatesInjected: chunksToInject.length, finalCharacterCount: injection.text.length });
 
     } catch (error) {
+        if (!current()) return;
         toastr.error(`Generation interceptor aborted: ${error.message}`, 'VectHare');
         console.error('VectHare: Failed to rearrange chat', error);
     }
@@ -2350,54 +2413,22 @@ export async function vectorizeAll(settings, batchSize) {
         // Show progress panel
         progressTracker.show('Vectorizing Chat', totalMessages, 'Messages');
 
-        let finished = false;
-        let iteration = 0;
-        let processedCount = 0;
-        let totalChunks = 0;
-
-        while (!finished) {
-            if (is_send_press) {
-                toastr.info('Message generation is in progress.', 'Vectorization aborted');
-                progressTracker.complete(false, 'Aborted - message generation in progress');
-                throw new Error('Message generation in progress');
-            }
-
-            // This is an explicit user action. It must work independently of
-            // the per-chat auto-sync toggle; auto-sync only controls event-
-            // driven updates after the initial history has been indexed.
-            const result = await synchronizeChat(settings, batchSize, true);
-
-            // Handle disabled/blocked state
-            if (result.remaining === -1) {
-                logger.debug('VectHare: Vectorization blocked or disabled');
-                progressTracker.complete(false, 'Blocked or disabled');
-                return;
-            }
-
-            finished = result.remaining <= 0;
-            iteration++;
-
-            // Update progress with actual counts
-            processedCount += result.messagesProcessed;
-            totalChunks += result.chunksCreated;
-
-            progressTracker.updateProgress(
-                processedCount,
-                result.remaining > 0 ? `Processing... ${result.remaining} messages remaining` : 'Finalizing...'
-            );
-            progressTracker.updateChunks(totalChunks);
-
-            logger.debug(`VectHare: Vectorization iteration ${iteration}, ${result.remaining > 0 ? result.remaining + ' remaining' : 'complete'} (${result.chunksCreated} chunks this batch)`);
-
-            if (chatId !== getCurrentChatId()) {
-                progressTracker.complete(false, 'Chat changed during vectorization');
-                throw new Error('Chat changed');
-            }
+        if (chatId !== getCurrentChatId()) {
+            progressTracker.complete(false, 'Chat changed during vectorization');
+            return;
         }
-
+        const result = await synchronizeChat(settings, batchSize, true, true);
+        if (result.remaining === -1) {
+            progressTracker.complete(false, 'Blocked or disabled');
+            return;
+        }
+        if (result.itemsFailed) {
+            throw new Error(`${result.itemsFailed} of ${result.messagesProcessed} chunks failed`);
+        }
+        const { messagesProcessed: processedCount, chunksCreated: totalChunks } = result;
         progressTracker.complete(true, `Vectorized ${processedCount} messages (${totalChunks} chunks)`);
         toastr.success('Chat vectorized successfully', 'VectHare');
-        logger.debug(`VectHare: ✅ Vectorization complete after ${iteration} iterations`);
+        logger.debug(`VectHare: Vectorization complete, ${totalChunks} chunks stored`);
     } catch (error) {
         console.error('VectHare: Failed to vectorize all', error);
         progressTracker.addError(error.message);

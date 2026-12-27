@@ -214,44 +214,46 @@ function tokenize(text, options = {}) {
         minLength = 2
     } = options;
 
-    // Normalize and split
-    let tokens = text
-        .toLowerCase()
-        .replace(/[^\w\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .split(/\s+/)
-        .filter(token => token.length >= minLength);
-
-    // Remove stop words
-    if (removeStopWords) {
-        tokens = tokens.filter(token => !STOP_WORDS.has(token));
+    const tokens = [];
+    for (const word of tokenizeSimple(text)) {
+        // A single ideograph can be a complete name or object.
+        if (word.length < minLength && !(minLength === 2 && /\p{Script=Han}/u.test(word))) continue;
+        if (removeStopWords && STOP_WORDS.has(word)) continue;
+        // Porter is an English stemmer. Preserve other scripts and identifiers.
+        tokens.push(stem && /^[a-z]{4,}$/.test(word) ? porterStemmer(word) : word);
     }
-
-    // Apply Porter stemming
-    if (stem) {
-        tokens = tokens.map(token => {
-            // Don't stem very short words or numbers
-            if (token.length <= 3 || /^\d+$/.test(token)) return token;
-            return porterStemmer(token);
-        });
-    }
-
-    // Deduplicate (preserve order)
-    return [...new Set(tokens)];
+    // Query repetition must not amplify a score. Corpus TF needs every occurrence.
+    return options.keepDuplicates ? tokens : [...new Set(tokens)];
 }
 
-/**
- * Simple tokenizer (no stemming, no stop word removal)
- * For backwards compatibility
- */
+const wordPattern = /[\p{L}\p{N}\p{M}_]+/gu;
+const needsSegmentation = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}]/u;
+let segmenter;
+
+/** Canonical word tokens shared by document and query processing. */
 function tokenizeSimple(text) {
-    if (!text || typeof text !== 'string') return [];
-    return text
-        .toLowerCase()
-        .replace(/[^\w\s]/g, ' ')
-        .split(/\s+/)
-        .filter(token => token.length > 0);
+    if (typeof text !== 'string' || !text) return [];
+    const normalized = text.normalize('NFKC').toLowerCase();
+    if (!needsSegmentation.test(normalized)) return normalized.match(wordPattern) || [];
+    const tokens = [];
+    for (const word of normalized.match(wordPattern) || []) {
+        if (!needsSegmentation.test(word)) {
+            tokens.push(word);
+        } else if (typeof Intl.Segmenter === 'function') {
+            segmenter ??= new Intl.Segmenter('und', { granularity: 'word' });
+            for (const part of segmenter.segment(word)) {
+                if (part.isWordLike) tokens.push(part.segment);
+            }
+        } else {
+            // Older browsers can still match fragments in unspaced text.
+            const chars = [...word];
+            for (let i = 0; i < chars.length; i++) {
+                tokens.push(chars[i]);
+                if (i) tokens.push(chars[i - 1] + chars[i]);
+            }
+        }
+    }
+    return tokens;
 }
 
 /**
@@ -282,8 +284,7 @@ function calculateIDF(documentTermFreqs, totalDocs, delta = DEFAULT_DELTA) {
 
     // Count how many documents contain each term
     for (const tfMap of documentTermFreqs) {
-        const uniqueTerms = new Set(tfMap.keys());
-        for (const term of uniqueTerms) {
+        for (const term of tfMap.keys()) {
             documentFrequency.set(term, (documentFrequency.get(term) || 0) + 1);
         }
     }
@@ -350,40 +351,18 @@ export class BM25Scorer {
         // Tokenize and calculate TF for each document
         let totalLength = 0;
         for (const doc of documents) {
-            let allTokens = [];
-            let contentLength = 0; // Track only content tokens for length normalization
-
-            // Field boosting: duplicate title/tag tokens for higher weight
-            // Note: Boosted tokens count for TF but NOT for document length
-            // This prevents length normalization from penalizing field-boosted docs
+            const tokens = tokenize(doc.text, { keepDuplicates: true });
+            const tf = calculateTermFrequency(tokens);
             if (this.fieldBoosting) {
-                // Title tokens (4x weight)
-                if (doc.title) {
-                    const titleTokens = tokenize(doc.title);
-                    for (let i = 0; i < 4; i++) {
-                        allTokens.push(...titleTokens);
-                    }
-                }
-                // Tag tokens (4x weight) - high weight since tags are curated keywords
-                if (doc.tags && Array.isArray(doc.tags)) {
-                    const tagTokens = doc.tags.flatMap(tag => tokenize(tag));
-                    for (let i = 0; i < 4; i++) {
-                        allTokens.push(...tagTokens);
-                    }
+                // Title and tag hits add weight without inflating content length.
+                const fields = [doc.title, ...(Array.isArray(doc.tags) ? doc.tags : [])];
+                for (const field of fields) {
+                    for (const token of tokenize(field)) tf.set(token, (tf.get(token) || 0) + 4);
                 }
             }
-
-            // Content tokens (1x weight)
-            const contentTokens = tokenize(doc.text);
-            allTokens.push(...contentTokens);
-            contentLength = contentTokens.length;
-
-            const tf = calculateTermFrequency(allTokens);
-
             this.documentTermFreqs.push(tf);
-            // Use content length for normalization, not total tokens
-            this.documentLengths.push(contentLength);
-            totalLength += contentLength;
+            this.documentLengths.push(tokens.length);
+            totalLength += tokens.length;
         }
 
         // Calculate average document length
@@ -406,7 +385,6 @@ export class BM25Scorer {
      * @returns {number} BM25+ score
      */
     scoreDocument(queryTokens, docIndex) {
-        if (this.avgDocLength === 0) return 0; // Avoid division by zero
         if (!queryTokens || queryTokens.length === 0) return 0;
         if (docIndex < 0 || docIndex >= this.totalDocs) return 0;
 
@@ -416,6 +394,7 @@ export class BM25Scorer {
         // Critical null checks to prevent crash with empty/invalid data
         if (!docTF || docLength === undefined || docLength === null) return 0;
 
+        const lengthNorm = 1 - this.b + this.b * (docLength / (this.avgDocLength || 1));
         let score = 0;
         let matchedTerms = 0;
 
@@ -429,9 +408,6 @@ export class BM25Scorer {
             const tf = this.sublinearTf ? Math.log(1 + rawTf) : rawTf;
 
             const idf = this.idf.get(token) || 0;
-
-            // Length normalization factor
-            const lengthNorm = 1 - this.b + this.b * (docLength / this.avgDocLength);
 
             // BM25+ term score
             const termScore = idf * (tf * (this.k1 + 1)) / (tf + this.k1 * lengthNorm);
@@ -546,33 +522,30 @@ export function applyBM25Scoring(results, query, options = {}) {
 
     logger.debug(`[BM25] Applying BM25 scoring to ${results.length} results (k1=${k1}, b=${b}, α=${alpha}, β=${beta})`);
 
-    // Create BM25 scorer
-    const scorer = createBM25Scorer(results, { k1, b });
-
-    // Score all results
     const queryTokens = tokenize(query);
     if (queryTokens.length === 0) {
         console.warn('[BM25] Empty query after tokenization, returning original results');
         return results;
     }
-    
+
+    const scorer = createBM25Scorer(results, { k1, b });
     const bm25Scores = results.map((_, idx) => scorer.scoreDocument(queryTokens, idx));
-    const maxBM25Score = bm25Scores.length > 0 ? Math.max(...bm25Scores, 0.0001) : 0.0001;
+    const maxBM25Score = bm25Scores.reduce((max, score) => Math.max(max, score), 0.0001);
 
     // Combine scores
     const scoredResults = results.map((result, idx) => {
-        const bm25Score = scorer.scoreDocument(queryTokens, idx);
+        const bm25Score = bm25Scores[idx];
         const normalizedBM25 = maxBM25Score > 0 ? bm25Score / maxBM25Score : 0;
 
         // Normalize vector score to [0, 1] range (assuming it's already in [0, 1])
-        const normalizedVector = result.score ?? result.originalScore;
+        const normalizedVector = Number(result.score ?? result.originalScore) || 0;
 
         // Combined score: weighted sum of vector and BM25 scores
         const combinedScore = alpha * normalizedVector + beta * normalizedBM25;
 
         return {
             ...result,
-            score: combinedScore,
+            score: result.metadata?.scoreUnavailable ? Math.max(normalizedVector, combinedScore) : combinedScore,
             vectorScore: normalizedVector,
             bm25Score: bm25Score,
             normalizedBM25: normalizedBM25,

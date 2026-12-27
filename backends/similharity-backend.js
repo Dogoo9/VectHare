@@ -28,11 +28,12 @@ export const PLUGIN_API = '/api/plugins/similharity';
  * @param {object} [options.query] Query-string parameters
  * @returns {Promise<Response>}
  */
-export function pluginRequest(path, { method, body, query } = {}) {
+export function pluginRequest(path, { method, body, query, signal } = {}) {
     const url = `${PLUGIN_API}${path}${query ? `?${new URLSearchParams(query)}` : ''}`;
     return fetch(url, {
         method: method || (body !== undefined ? 'POST' : 'GET'),
         headers: getRequestHeaders(),
+        ...(signal && { signal }),
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
 }
@@ -47,7 +48,7 @@ export function modelFromSettings(settings) {
     const locator = settings.collection_locator || settings.storageLocator;
     if (locator) return locator.model ?? '';
     const modelField = getModelField(settings.source);
-    return modelField ? settings[modelField] || '' : '';
+    return settings.model ?? (modelField ? settings[modelField] || '' : '');
 }
 
 /** Converts plugin result rows to { hashes, metadata }. */
@@ -95,7 +96,7 @@ export class SimilharityBackend extends VectorBackend {
      * @returns {object}
      */
     _target(collectionId, settings, _op) {
-        return { collectionId: this._stripRegistryPrefix(collectionId) };
+        return { collectionId: settings._collectionResolved ? collectionId : this._stripRegistryPrefix(collectionId) };
     }
 
     /** Converts an item to the shape the insert endpoint expects. */
@@ -139,8 +140,8 @@ export class SimilharityBackend extends VectorBackend {
         throw new Error(`[${this.label}] Failed to ${what}: ${response.status} ${response.statusText} - ${errorBody}`);
     }
 
-    async _post(path, body, what) {
-        const response = await pluginRequest(path, { body });
+    async _post(path, body, what, signal) {
+        const response = await pluginRequest(path, { body, signal });
         await this._throwIfFailed(response, what);
         return response.json();
     }
@@ -162,10 +163,20 @@ export class SimilharityBackend extends VectorBackend {
     }
 
     async getSavedHashes(collectionId, settings) {
-        const data = await this._post('/chunks/list',
-            this._body(collectionId, settings, 'list', { limit: VECTOR_LIST_LIMIT }),
-            `get saved hashes for ${collectionId}`);
-        return data.items ? data.items.map(item => item.hash) : [];
+        const hashes = [];
+        let cursor;
+        let page;
+        do {
+            page = await this.listChunks(collectionId, settings, {
+                hashesOnly: true, limit: VECTOR_LIST_LIMIT, offset: hashes.length, cursor,
+            });
+            if (!Array.isArray(page.items) || (!page.items.length && page.hasMore)) {
+                throw new Error('Storage hash enumeration is incomplete.');
+            }
+            hashes.push(...page.items.map(item => item.hash));
+            cursor = page.nextCursor;
+        } while (page.hasMore);
+        return hashes;
     }
 
     async insertVectorItems(collectionId, items, settings) {
@@ -175,6 +186,7 @@ export class SimilharityBackend extends VectorBackend {
         for (let start = 0; start < items.length; start += batchSize) {
             const batch = items.slice(start, start + batchSize);
             const response = await pluginRequest('/chunks/insert', {
+                signal: settings.embedding_signal,
                 body: this._body(collectionId, settings, 'insert', {
                     items: batch.map(item => this._mapItem(item, settings, collectionId)),
                 }, { inference: true, embeddingPrefix: settings.embedding_document_prefix }),
@@ -191,6 +203,7 @@ export class SimilharityBackend extends VectorBackend {
 
     async deleteVectorItems(collectionId, hashes, settings) {
         const response = await pluginRequest('/chunks/delete', {
+            signal: settings.embedding_signal,
             body: this._body(collectionId, settings, 'delete', { hashes }),
         });
         await this._throwIfFailed(response, `delete vectors from ${collectionId}`);
@@ -203,6 +216,7 @@ export class SimilharityBackend extends VectorBackend {
             return null;
         }
         const response = await pluginRequest('/chunks/query', {
+            signal: settings.embedding_signal,
             body: this._body(collectionId, settings, 'query', {
                 searchText,
                 topK,
@@ -215,19 +229,57 @@ export class SimilharityBackend extends VectorBackend {
         return formatResults(data.results || data.chunks || []);
     }
 
-    async queryCollection(collectionId, searchText, topK, settings, queryVector = null) {
-        return await this._query(collectionId, searchText, topK, 0.0, settings, queryVector)
+    async queryCollection(collectionId, searchText, topK, settings, queryVector = null, threshold = 0) {
+        return await this._query(collectionId, searchText, topK, threshold, settings, queryVector)
             ?? { hashes: [], metadata: [] };
     }
 
     async queryMultipleCollections(collectionIds, searchText, topK, threshold, settings, queryVector = null) {
-        const results = {};
+        // Similharity embeds once per profile and preserves each target's
+        // tenant filter. Old plugins only understand individual requests.
+        const results = Object.create(null);
+        const ids = [...new Set(collectionIds)];
+        if (ids.length > 1 && this.multiSupported !== false) {
+            for (let start = 0; start < ids.length; start += 64) {
+                settings.embedding_signal?.throwIfAborted();
+                const batch = ids.slice(start, start + 64);
+                const targets = batch.map(id => this._target(id, settings, 'query'));
+                const response = await pluginRequest('/chunks/query-multi', {
+                    signal: settings.embedding_signal,
+                    body: {
+                        ...settings.inference_request_args,
+                        backend: this.type, targets, searchText, topK, threshold,
+                        source: settings.source || 'transformers', model: modelFromSettings(settings),
+                        ...(queryVector ? { queryVector } : {}),
+                        ...(settings.embedding_query_prefix && { embeddingPrefix: settings.embedding_query_prefix }),
+                    },
+                });
+                if (response.status === 404 || response.status === 405) {
+                    this.multiSupported = false;
+                    break;
+                }
+                await this._throwIfFailed(response, 'query collections');
+                const data = await response.json();
+                if (!Array.isArray(data.results) || data.results.length !== batch.length) {
+                    throw new Error('Incomplete multi-collection query response.');
+                }
+                batch.forEach((id, i) => {
+                    const row = data.results[i];
+                    results[id] = Array.isArray(row?.results)
+                        ? formatResults(row.results)
+                        : { hashes: [], metadata: [], error: row?.error || 'Missing collection results.' };
+                });
+            }
+            if (this.multiSupported !== false) return results;
+        }
         const concurrency = Math.max(1, Math.min(8, Number(settings.multi_query_concurrency) || 4));
-        await AsyncUtils.parallel(collectionIds.map(collectionId => async () => {
+        await AsyncUtils.parallel(ids.filter(id => !results[id]).map(collectionId => async () => {
+            settings.embedding_signal?.throwIfAborted();
             try {
                 results[collectionId] = await this._query(collectionId, searchText, topK, threshold, settings, queryVector)
                     ?? { hashes: [], metadata: [] };
             } catch (error) {
+                settings.embedding_signal?.throwIfAborted();
                 console.error(`VectHare: Query failed for ${collectionId}:`, error.message);
                 results[collectionId] = { hashes: [], metadata: [], error: error.message };
             }
@@ -262,13 +314,15 @@ export class SimilharityBackend extends VectorBackend {
             offset: options.offset || 0,
             limit: options.limit || 100,
             includeVectors: options.includeVectors || false,
-        }), `list chunks in ${collectionId}`);
+            ...(options.hashesOnly && { hashesOnly: true }),
+            ...(options.cursor != null && { cursor: options.cursor }),
+        }), `list chunks in ${collectionId}`, settings.embedding_signal);
     }
 
     async updateChunkText(collectionId, hash, newText, settings) {
         const response = await pluginRequest(`/chunks/${encodeURIComponent(hash)}/text`, {
-            method: 'PATCH',
-            body: this._body(collectionId, settings, 'updateText', { text: newText }, { inference: true, embeddingPrefix: settings.embedding_document_prefix }),
+            method: 'PATCH', signal: settings.embedding_signal,
+            body: this._body(collectionId, settings, 'updateText', { text: newText, preserveHash: true }, { inference: true, embeddingPrefix: settings.embedding_document_prefix }),
         });
         await this._throwIfFailed(response, `update chunk text in ${collectionId} (hash: ${hash})`);
         return response.json();
@@ -276,7 +330,7 @@ export class SimilharityBackend extends VectorBackend {
 
     async updateChunkMetadata(collectionId, hash, metadata, settings) {
         const response = await pluginRequest(`/chunks/${encodeURIComponent(hash)}/metadata`, {
-            method: 'PATCH',
+            method: 'PATCH', signal: settings.embedding_signal,
             body: this._body(collectionId, settings, 'updateMetadata', { metadata }),
         });
         await this._throwIfFailed(response, `update chunk metadata in ${collectionId} (hash: ${hash})`);
@@ -299,6 +353,7 @@ export class SimilharityBackend extends VectorBackend {
         const { vectorWeight = 0.5, textWeight = 0.5, fusionMethod = 'rrf', rrfK = 60, keywords } = hybridOptions;
         try {
             const response = await pluginRequest('/chunks/hybrid-query', {
+                signal: settings.embedding_signal,
                 body: this._body(collectionId, settings, 'hybrid', {
                     searchText,
                     topK,
@@ -330,6 +385,7 @@ export class SimilharityBackend extends VectorBackend {
             }
             console.warn(`[${this.label}] Hybrid endpoint not available (${response.status}), falling back to vector-only search`);
         } catch (error) {
+            settings.embedding_signal?.throwIfAborted();
             console.warn(`[${this.label}] Hybrid search failed:`, error.message);
         }
         return this.queryCollection(collectionId, searchText, topK, settings);

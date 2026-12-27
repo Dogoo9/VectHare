@@ -1,4 +1,4 @@
-import { porterStemmer } from './bm25-scorer.js';
+import { porterStemmer, tokenizeSimple } from './bm25-scorer.js';
 import { substituteParams } from '../../../../../script.js';
 import { logger } from '../utils/logger.js';
 
@@ -79,8 +79,15 @@ function normalizeTokenBoundaries(text) {
         .trim();
 }
 
+const unspacedScript = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}]/u;
+const hasUnicode = /[^\x00-\x7f]/;
+function keywordTokens(text, minLength) {
+    return tokenizeSimple(text).filter(word =>
+        /^\p{L}[\p{L}\p{M}]*$/u.test(word) && (word.length >= minLength || (word.length >= 2 && unspacedScript.test(word))));
+}
+
 function extractQueryTokens(query) {
-    return new Set(normalizeTokenBoundaries(String(query || '').toLowerCase()).match(/\b[a-z]{3,}\b/g) || []);
+    return new Set(keywordTokens(normalizeTokenBoundaries(String(query || '')), 3));
 }
 
 /** Weight increment per frequency count above minimum */
@@ -268,13 +275,14 @@ const KEYWORD_STOP_WORDS = new Set([
  * @returns {Set<string>} Combined stopwords set
  */
 function getCombinedStopwords(settings = null) {
+    if (!settings?.custom_stopwords) return KEYWORD_STOP_WORDS;
     const combined = new Set(KEYWORD_STOP_WORDS);
 
     // Add custom stopwords if settings provided
     if (settings && settings.custom_stopwords && typeof settings.custom_stopwords === 'string') {
         // Process ST macros ({{char}}, {{user}}, etc.) before splitting
         let processedString = substituteParams(settings.custom_stopwords);
-        processedString = processedString.toLowerCase();
+        processedString = processedString.normalize('NFKC').toLowerCase();
 
         const customWords = processedString
             .split(',')
@@ -305,7 +313,7 @@ export function extractLorebookKeywords(entry, settings = null) {
     if (Array.isArray(entry.key)) {
         entry.key.forEach(k => {
             if (k && typeof k === 'string' && k.trim()) {
-                const normalized = k.trim().toLowerCase();
+                const normalized = k.trim().normalize('NFKC').toLowerCase();
                 // Filter out stop words - they're too common to be useful as keywords
                 // Don't stem: keys are often names/titles that should match exactly
                 if (!stopwords.has(normalized) && normalized.length >= 2) {
@@ -319,7 +327,7 @@ export function extractLorebookKeywords(entry, settings = null) {
     if (Array.isArray(entry.keysecondary)) {
         entry.keysecondary.forEach(k => {
             if (k && typeof k === 'string' && k.trim()) {
-                const normalized = k.trim().toLowerCase();
+                const normalized = k.trim().normalize('NFKC').toLowerCase();
                 // Filter out stop words
                 // Don't stem: keys are often names/titles that should match exactly
                 if (!stopwords.has(normalized) && normalized.length >= 2) {
@@ -363,7 +371,7 @@ export function extractTextKeywords(text, options = {}) {
     cleanedText = cleanedText.replace(/\*[^*]+\*/g, ' '); // Remove *italicized examples*
     // Strip possessive 's before tokenization (e.g., "Strovolos's" → "Strovolos")
     cleanedText = cleanedText.replace(/'s\b/g, '');
-    cleanedText = normalizeTokenBoundaries(cleanedText);
+    cleanedText = normalizeTokenBoundaries(cleanedText.normalize('NFKC'));
 
     // Step 2: Determine scan area based on level
     const scanArea = config.headerSize
@@ -373,20 +381,20 @@ export function extractTextKeywords(text, options = {}) {
     // Step 2.5: Detect capitalized words (likely proper nouns/names) before lowercasing
     // Match words that are capitalized mid-sentence or in titles
     const properNouns = new Set();
-    const capitalizedPattern = /\b[A-Z][a-z]{3,}\b/g;
+    const capitalizedPattern = /(?<![\p{L}\p{M}])\p{Lu}[\p{Ll}\p{M}]{2,}(?![\p{L}\p{M}])/gu;
     let match;
     while ((match = capitalizedPattern.exec(scanArea)) !== null) {
         properNouns.add(match[0].toLowerCase());
     }
 
     // Step 3: Extract and count words
-    const topicWords = scanArea.toLowerCase().match(/\b[a-z]{4,}\b/g) || [];
+    const topicWords = keywordTokens(scanArea, 4);
     const wordCounts = new Map();
 
     for (const word of topicWords) {
         if (stopwords.has(word)) continue;
         // Don't stem proper nouns/names - they should match exactly
-        const stemmed = properNouns.has(word) ? word : porterStemmer(word);
+        const stemmed = properNouns.has(word) || !/^[a-z]+$/.test(word) ? word : porterStemmer(word);
         wordCounts.set(stemmed, (wordCounts.get(stemmed) || 0) + 1);
     }
 
@@ -419,7 +427,7 @@ export function extractTextKeywords(text, options = {}) {
     }
 
     // Step 5.5: Extract simple phrases (bi-grams) for better semantic recall
-    const phraseTokens = normalizeTokenBoundaries(scanArea).toLowerCase().match(/\b[a-z]{4,}\b/g) || [];
+    const phraseTokens = topicWords;
     const phraseCounts = new Map();
     for (let i = 0; i < phraseTokens.length - 1; i++) {
         const a = phraseTokens[i];
@@ -477,9 +485,10 @@ export function extractChatKeywords(text, options = {}) {
     const keywords = [];
     const seen = new Set();
 
+    text = text.normalize('NFKC');
     // Find capitalized words that aren't at sentence start
     // Looks for capital letter followed by lowercase, not preceded by sentence-ending punctuation
-    const properNounRegex = /(?<![.!?]\s*)(?<=\s|^"|^'|^\*|"|'|\*)\b([A-Z][a-z]{2,})\b/g;
+    const properNounRegex = /(?<![.!?]\s*)(?<=\s|^"|^'|^\*|"|'|\*)(\p{Lu}[\p{Ll}\p{M}]{2,})(?![\p{L}\p{M}])/gu;
     let match;
 
     while ((match = properNounRegex.exec(text)) !== null) {
@@ -496,6 +505,15 @@ export function extractChatKeywords(text, options = {}) {
         keywords.push({ text: word, weight: baseWeight });
 
         if (keywords.length >= maxKeywords) break;
+    }
+
+    if (keywords.length < maxKeywords && unspacedScript.test(text)) {
+        for (const word of keywordTokens(text, 2)) {
+            if (!unspacedScript.test(word) || seen.has(word) || stopwords.has(word)) continue;
+            seen.add(word);
+            keywords.push({ text: word, weight: baseWeight });
+            if (keywords.length >= maxKeywords) break;
+        }
     }
 
     if (keywords.length > 0) {
@@ -557,11 +575,11 @@ export function extractBM25Keywords(text, options = {}) {
     }
 
     // Strip possessive 's before tokenization
-    scanText = scanText.replace(/'s\b/g, '');
+    scanText = scanText.normalize('NFKC').replace(/'s\b/g, '');
 
     // Detect capitalized words (proper nouns/names) before lowercasing
     const properNouns = new Set();
-    const capitalizedPattern = /\b[A-Z][a-z]{3,}\b/g;
+    const capitalizedPattern = /(?<![\p{L}\p{M}])\p{Lu}[\p{Ll}\p{M}]{2,}(?![\p{L}\p{M}])/gu;
     let match;
     while ((match = capitalizedPattern.exec(scanText)) !== null) {
         properNouns.add(match[0].toLowerCase());
@@ -569,9 +587,9 @@ export function extractBM25Keywords(text, options = {}) {
 
     // Split into sentences (mini-corpus for IDF calculation)
     const sentences = scanText
-        .split(/[.!?\n]+/)
+        .split(/[.!?。！？\n]+/)
         .map(s => s.trim())
-        .filter(s => s.length > 10); // Skip very short fragments
+        .filter(s => s.length > 10 || unspacedScript.test(s)); // Skip very short fragments
 
     if (sentences.length === 0) {
         // Fallback: treat whole text as one sentence
@@ -580,14 +598,12 @@ export function extractBM25Keywords(text, options = {}) {
 
     // Tokenize each sentence
     const tokenizeSentence = (s) => {
-        return s
-            .toLowerCase()
-            .replace(/[^\w\s'-]/g, ' ')
-            .split(/\s+/)
-            .filter(t => t.length >= minWordLength && !stopwords.has(t))
+        const tokens = hasUnicode.test(s) ? keywordTokens(s, minWordLength)
+            : s.toLowerCase().replace(/[^\w\s'-]/g, ' ').split(/\s+/).filter(t => t.length >= minWordLength);
+        return tokens.filter(t => !stopwords.has(t))
             .map(t => {
                 // Don't stem proper nouns (names) - preserve them exactly
-                if (properNouns.has(t)) return t;
+                if (properNouns.has(t) || hasUnicode.test(t)) return t;
                 return t.length > 3 ? porterStemmer(t) : t;
             });
     };
@@ -628,7 +644,7 @@ export function extractBM25Keywords(text, options = {}) {
 
         // Boost for capitalized words (likely proper nouns/names)
         // Check in original text to preserve case info
-        const isCapitalized = text.includes(word.charAt(0).toUpperCase() + word.slice(1));
+        const isCapitalized = properNouns.has(word);
         const capitalBoost = isCapitalized ? 1.3 : 1.0;
 
         tfidfScores.push({
@@ -672,11 +688,11 @@ export function extractBM25Keywords(text, options = {}) {
  */
 function normalizeKeyword(kw, defaultWeight = DEFAULT_BASE_WEIGHT) {
     if (typeof kw === 'string') {
-        return { text: kw.toLowerCase(), weight: defaultWeight };
+        return { text: kw.normalize('NFKC').toLowerCase(), weight: defaultWeight };
     }
-    if (kw && typeof kw === 'object' && kw.text) {
+    if (kw && typeof kw.text === 'string' && kw.enabled !== false) {
         return {
-            text: kw.text.toLowerCase(),
+            text: kw.text.normalize('NFKC').toLowerCase(),
             weight: typeof kw.weight === 'number' ? kw.weight : defaultWeight
         };
     }
@@ -689,9 +705,11 @@ function normalizeKeyword(kw, defaultWeight = DEFAULT_BASE_WEIGHT) {
  * @param {string} keyword - Keyword to check (lowercased)
  * @returns {boolean}
  */
-function queryHasKeyword(query, keyword) {
-    if (!query || !keyword) return false;
-    return query.includes(keyword);
+export function queryHasKeyword(query, keyword) {
+    if (!keyword || !query?.includes(keyword)) return false;
+    if (unspacedScript.test(keyword)) return true;
+    const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${escaped}(?![\\p{L}\\p{M}\\p{N}_])`, 'u').test(query);
 }
 
 /**
@@ -740,7 +758,7 @@ export function applyKeywordBoost(results, query, options = {}) {
         perKeywordCap = true
     } = options;
 
-    const queryLower = query.toLowerCase();
+    const queryLower = query.normalize('NFKC').toLowerCase();
     const queryTokens = extractQueryTokens(query);
 
     logger.debug('Starting keyword boost', { query, diminishingReturns, perKeywordCap });
@@ -748,11 +766,13 @@ export function applyKeywordBoost(results, query, options = {}) {
     const boosted = results.map(result => {
         const rawKeywords = result.keywords || result.metadata?.keywords || [];
         const matchedKeywords = [];
+        const seen = new Set();
         let boostSum = 0;
 
         for (const kw of rawKeywords) {
             const normalized = normalizeKeyword(kw);
-            if (!normalized) continue;
+            if (!normalized || seen.has(normalized.text)) continue;
+            seen.add(normalized.text);
 
             if (queryHasKeyword(queryLower, normalized.text)) {
                 matchedKeywords.push(normalized);

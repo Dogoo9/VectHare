@@ -43,3 +43,18 @@ describe('retrieval evaluation', () => {
         expect(report.methods.rrf.meanFusionLatencyMs).toBeGreaterThanOrEqual(0);
     });
 });
+
+it('uses the same weighted ranking for production and evaluation, including a flat lexical list', () => {
+    const q = {
+        dense: [{ hash: 2, score: 0.7 }, { hash: 1, score: 0.6 }],
+        lexical: [{ hash: 1, bm25Score: 12 }],
+        relevance: { 1: 3 },
+    };
+    const evaluation = evaluateRetrieval([{ name: 'one lexical result', queries: [q] }], { k: 1, latencyIterations: 1 });
+    expect(evaluation.methods.weighted.aggregate.recall.mean).toBe(1);
+});
+
+it('counts duplicate result IDs once and treats unknown prototype names as nonrelevant', () => {
+    const metrics = retrievalMetrics([1, '1', 'constructor'], { 1: 3 }, 3);
+    expect(metrics).toEqual({ recall: 1, precision: 0.5, mrr: 1, ndcg: 1 });
+});

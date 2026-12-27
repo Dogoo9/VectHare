@@ -1,8 +1,9 @@
 import { extension_settings } from '../../../../extensions.js';
 import { parseRegistryKey } from './collection-ids.js';
 import { collectionStorageKey, fingerprintKey, storageSettings, compareEmbeddingFingerprints } from './collection-portability.js';
+import { EMBEDDING_PROVIDERS, getModelField } from './providers.js';
 
-const modelFields = { webllm: 'webllm_model', ollama: 'ollama_model', openai: 'openai_model', cohere: 'cohere_model', vllm: 'vllm_model', palm: 'google_model', vertexai: 'google_model' };
+const modelFields = [...new Set(Object.values(EMBEDDING_PROVIDERS).map(provider => provider.modelField).filter(Boolean))];
 
 /** Resolve only unambiguous aliases. Qualified names cannot borrow peer metadata. */
 export function storedCollectionKey(id, collections = extension_settings?.vecthare?.collections || {}) {
@@ -27,19 +28,29 @@ export function resolveCollectionSettings(id, settings = {}) {
     const key = storedCollectionKey(id);
     const meta = key ? extension_settings.vecthare.collections[key] : {};
     const registry = extension_settings.vecthare?.vecthare_collection_registry || [];
-    const matches = registry.filter(k => parseRegistryKey(k).backend && parseRegistryKey(k).collectionId === parseRegistryKey(id).collectionId);
-    if (!parseRegistryKey(id).backend && matches.length > 1) throw new Error(`Ambiguous collection ID: ${id}. Select its physical namespace.`);
-    const parsed = parseRegistryKey(parseRegistryKey(id).backend ? id : matches[0] || key || id);
+    const requested = parseRegistryKey(id);
+    const matches = requested.backend ? [] : registry.filter(k => {
+        const entry = parseRegistryKey(k);
+        return entry.backend && entry.collectionId === requested.collectionId && (!requested.source || entry.source === requested.source);
+    });
+    if (matches.length > 1) throw new Error(`Ambiguous collection ID: ${id}. Select its physical namespace.`);
+    const parsed = requested.backend ? requested : parseRegistryKey(matches[0] || key || id);
     const connection = meta.embeddingConnection;
+    const source = parsed.source || settings.source;
+    const field = getModelField(source);
+    const model = meta.preferredModel ?? (source === settings.source ? settings.model : undefined) ?? (field && settings[field]) ?? '';
     const locator = settings.collection_locator || settings.storageLocator || meta.storageLocator || (parsed.backend ? {
         backend: parsed.backend === 'vectra' ? 'standard' : parsed.backend,
-        source: parsed.source, model: meta.preferredModel ?? settings.model ?? settings[modelFields[parsed.source]] ?? '', collectionId: parsed.collectionId,
+        source, model, collectionId: parsed.collectionId,
     } : null);
     if ((meta.retrievalMode || settings.retrieval_mode) !== 'lexical_only' && connection && compareEmbeddingFingerprints(meta.embedding?.fingerprint, connection.fingerprint).status !== 'compatible') {
         throw new Error('Saved embedding profile differs from stored vector provenance. Re-test or rebuild.');
     }
     return {
-        ...settings, ...(locator && !connection ? { source: locator.source } : {}), ...(connection ? { source: connection.source, use_alt_endpoint: true, alt_endpoint_url: connection.endpoint,
+        ...settings,
+        source: locator?.source ?? source,
+        model: locator?.model ?? model,
+        ...(connection ? { source: connection.source, use_alt_endpoint: true, alt_endpoint_url: connection.endpoint,
             local_embedding_profile: { ...connection, probes: meta.embedding?.probes }, embedding_fingerprint: connection.fingerprint, embeddingCompatibility: meta.embedding?.compatibility } : {}),
         collection_locator: locator, retrieval_mode: meta.retrievalMode || settings.retrieval_mode, _collectionResolved: true,
     };
@@ -62,7 +73,7 @@ export function embeddingProfileKey(settings) {
     const routed = storageSettings(settings);
     return JSON.stringify([routed.vector_backend || 'standard', routed.source, routed.model ?? '',
         settings.retrieval_mode, settings.source, settings.local_embedding_profile || settings.alt_endpoint_url || '', fingerprintKey(settings.embedding_fingerprint),
-        ...Object.values(modelFields).map(f => settings[f] || '')]);
+        ...modelFields.map(f => settings[f] || '')]);
 }
 
 const locks = new Set();

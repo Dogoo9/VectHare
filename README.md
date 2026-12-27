@@ -1,22 +1,38 @@
 # 🐰 VectHare - Advanced RAG for SillyTavern
 
-> *It's like having a perfect memory for your roleplay conversations.* VectHare brings intelligent context retrieval to SillyTavern with temporal decay, conditional activation, and multiple vector backends.
+> Find earlier dialogue, character details and lore for the current scene. VectHare searches indexed material and adds selected passages to SillyTavern's prompt.
 
-![Version](https://img.shields.io/badge/version-2.2.0--alpha-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
+![Version](https://img.shields.io/badge/version-2.3.0--alpha-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Status](https://img.shields.io/badge/status-Active-brightgreen)
 
 ---
 
-This is forked from Coneja-Chibi/Vecthare since it is missing fixes.
+This fork pairs VectHare 2.3.0-alpha with Similharity 3.3.0 on the `Similharity-Plugin` branch. Restart SillyTavern after updating the plugin and reload each browser tab. Existing choices for providers, indexing, hybrid search and prompt budgets are preserved.
 
-## 🎯 What is VectHare?
+## Starting a long roleplay
 
-VectHare is an **advanced Retrieval-Augmented Generation (RAG) system** for SillyTavern that transforms how your AI characters recall and use past events. Instead of traditional memory tokens, VectHare vectorizes your chat history and intelligently retrieves relevant context when generating responses.
+1. In **Setup**, select the embedding provider and storage backend. Use the same embedding model for indexing and search. Changing models can require a new collection.
+2. In **Chat**, use **Add content** for lorebooks or documents. **Sync chat** indexes the open conversation. **Auto-sync this chat** keeps its index current. When several providers have a copy, select the intended collection. Uploaded transcripts get their own IDs.
+3. In **Retrieval → Search and ranking**, try **Enable Hybrid Search** for names, phrases and paraphrases. The lexical index lives in this browser. A new browser can still rank dense hits. On shared servers, rebuild older lexical-only indexes whose owner cannot be established.
+4. In **Retrieval → Prompt budget**, start with a small lore allowance and inspect **Chat → Search Debug** after a few turns. Max entries limits the number of hits. Exact matches can exceed the lore token estimate. Limit recalled dialogue separately in characters. Lower either allowance if the model starts repeating earlier scenes.
+5. On smaller screens, use **Collections → View Chunks**, select a passage, then use **Back to chunks** to return to the list. **Save** applies pending text and metadata edits. Text editing requires the matching plugin and a server-side embedding provider.
+
+### Storage and performance
+
+Similharity can embed a search once for up to 64 compatible collections. Searches with different embedding profiles stay separate. VectHare reads one paginated hash snapshot for a full sync and reconciles partial failures before retrying. Local Transformers and Ollama writes use up to 16 inputs per batch. Your configured rate limit still applies. **Setup → Rate and batch limits** controls the maximum number of calls and the interval.
+
+When replacing a chat index, VectHare verifies the requested hashes before removing obsolete rows. A failed run can leave completed rows alongside the previous ones. Repeating the operation reuses those rows. Back up your data before replacing or purging a collection. Native SillyTavern search can omit numerical similarity scores. In that case the client uses the server's accepted threshold as a lower bound and preserves rank on ties.
+
+Chat retrieval and semantic World Info each have a 30-second deadline. Timed-out work cannot update a later prompt. Retrieval depends on what was indexed, the search terms and the available prompt space. See [the synthetic evaluation and its limits](evaluation/README.md).
 
 ### Optional Summaryception integration
 
-With the matching [Summaryception fork](https://github.com/Dogoo9/Extension-Summaryception), configure an embedding provider and backend here, then choose **Summaryception → Injection → VectHare semantic recall → Enable and sync** for the active bank. This sends active summaries and subsequent search queries to the configured provider. It is off by default.
+With the matching [Summaryception fork](https://github.com/Dogoo9/Extension-Summaryception), configure an embedding provider and backend here, then choose **Summaryception → Settings → Optional semantic search → Enable and sync** for the active bank. This sends active summaries and subsequent search queries to the configured provider. It is off by default.
 
 VectHare maintains a separate index for each chat, bank and provider configuration. The `summaryception_idx_v1_` collections stay disabled for ordinary lore injection. Summaryception receives ranked IDs, verifies them against current memory, and selects summaries within its own prompt budget. Original-message recall is independent. Repeated syncs only embed missing or changed summaries. Remove the index from Summaryception before changing providers or uninstalling to clean up the stored copy.
+
+Summaryception 6 keeps the current story and selects earlier evidence. When VectHare uses that memory for lore search, it reads the current story first and excludes the writer's pinned section and past quotations from this extra search. Set **Summaryception Memory Used for Search** to 0 to disable it. This is separate from the optional event index above.
+
+**Recall earlier messages** indexes chat messages and can send their text to the configured embedding provider. Leave it off initially if Summaryception already recalls enough exact dialogue. When enabled, VectHare checks hits against live history and skips visible dialogue, discarded swipes, manually hidden messages and complete originals already quoted by Summaryception.
 
 ### The Problem It Solves
 
@@ -77,7 +93,7 @@ VectHare maintains a separate index for each chat, bank and provider configurati
 - View chunk counts and metadata
 - Enable/disable collections on the fly
 - Export and import collections for backup/sharing
-- Use **Duplicate collection** on a collection card to choose a name and destination: Standard (Vectra) or Qdrant. The destination defaults to the source backend. Copies preserve stored vectors and metadata without re-embedding; Similharity and a configured destination connection are required. Names accept 1–160 letters, numbers, underscores or hyphens. Qdrant multitenancy must be off when Qdrant is involved. Milvus destinations are unavailable because its adapter uses shared storage. Verified copies start paused so you can enable them when ready; incomplete copies remain paused for review or deletion.
+- Use **Duplicate collection** on a collection card to choose a name and destination: Standard (Vectra) or Qdrant. The destination defaults to the source backend. Copies preserve stored vectors and metadata without re-embedding; Similharity and a configured destination connection are required. Names accept 1–160 letters, numbers, underscores or hyphens. Qdrant multitenancy must be off when Qdrant is involved. Verified copies start paused so you can enable them when ready; incomplete copies remain paused for review or deletion.
 - In the chunk visualizer, **Bulk select mode** shows a checkbox for each chunk. Enable or disable only the selected chunks, with changes saved immediately. **Select filtered** includes matches beyond the loaded page; selections survive sorting and filtering, and the count identifies any hidden selections.
 
 Duplicates have independent chunk settings: enable/disable switches, keywords,
@@ -213,7 +229,7 @@ Supports 28 emotion types with Character Expressions integration!
 That's it! VectHare will be downloaded and enabled automatically.
 
 ### Step 2: Configure Embedding Provider
-1. Open **VectHare Settings** (🐰 icon in the extensions panel)
+1. Open **Extensions → VectHare → Setup**
 2. Select your embedding provider (Transformers, OpenAI, Ollama, BananaBread, etc.)
 3. Configure API keys if using cloud providers
 
@@ -221,11 +237,11 @@ That's it! VectHare will be downloaded and enabled automatically.
 
 Update the plugin and extension together when using shared Qdrant storage. The plugin reports each logical collection separately and scopes reads, edits, and purges to that collection.
 
-**Only needed for the Qdrant backend!**
+Similharity enables Qdrant and adds scored search, full chunk metadata and editing to Standard (Vectra). Native Standard search can run without it.
 
 ```bash
 cd SillyTavern/plugins
-git clone -b Similharity-Plugin https://github.com/Coneja-Chibi/VectHare.git similharity
+git clone -b Similharity-Plugin https://github.com/Dogoo9/VectHare.git similharity
 cd similharity
 npm install
 ```
@@ -365,6 +381,10 @@ Detailed docs available in the `/docs` folder:
 - **Character Expressions** - For sprite-based emotion detection
 
 ---
+
+## Offline verification
+
+Run `npm test` from the VectHare directory. To exercise the real server routes on Node 22.13 or later, set `SIMILHARITY_PATH` to the absolute path of the matching Similharity checkout before running the tests. The integration test uses a temporary Vectra directory, a simulated embedding endpoint and no live SillyTavern instance. Run `node scripts/benchmark-lexical.js` for the synthetic search benchmark.
 
 ## 🤝 Contributing
 

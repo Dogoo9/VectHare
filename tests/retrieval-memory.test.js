@@ -37,7 +37,7 @@ import * as searchDebug from '../ui/search-debug.js';
 import { selectFinalChunks } from '../core/retrieval-budget.js';
 import {
     buildKeywordScanText, buildSearchQueries, getChatCollectionId, markMemoryKeywordMatches, queryAndMergeCollections,
-    rearrangeChat, readSummaryKeywordText, readSummaryMemory, resetStickyLore, selectRecallChunks, synchronizeChat,
+    invalidateChat, rearrangeChat, readSummaryKeywordText, readSummaryMemory, resetStickyLore, selectRecallChunks, synchronizeChat,
 } from '../core/chat-vectorization.js';
 
 const base = { position: 0, depth: 2, top_k: 2, score_threshold: 0, deduplication_depth: 0, keyword_extraction_level: 'off' };
@@ -345,4 +345,90 @@ it.each([true, false])('keeps separate entries at index zero and respects rule c
     expect(prompts['3_vecthare'].value).toBe('Lore 1');
     await generate({ ...settings, dedup_index: false });
     expect(prompts['3_vecthare'].value).toContain('Lore 2');
+});
+
+describe('generation isolation', () => {
+    it('discards a delayed response after a newer generation completes', async () => {
+        let finish;
+        let started;
+        const waiting = new Promise(resolve => { started = resolve; });
+        context.chat = [{ mes: 'where?' }];
+        queryMultipleCollections.mockImplementationOnce(async () => new Promise(resolve => {
+            finish = resolve;
+            started();
+        })).mockResolvedValue(lore([[2, 0.9]]));
+        const onCurrent = vi.fn();
+        const first = rearrangeChat(context.chat, base, 'normal', true, { onCurrent });
+        await waiting;
+        const signal = queryMultipleCollections.mock.calls[0][4].embedding_signal;
+        await generate();
+        expect(signal.aborted).toBe(true);
+        await first;
+        expect(onCurrent).not.toHaveBeenCalled();
+        finish(lore([[1, 1]]));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(prompts['3_vecthare'].value).toBe('Lore 2');
+        invalidateChat(base);
+        expect(prompts['3_vecthare'].value).toBe('');
+        expect(window.VectHare_LastSearch).toBeNull();
+        expect(toastr.error).not.toHaveBeenCalled();
+    });
+
+    it('releases a generation if its provider never resolves', async () => {
+        vi.useFakeTimers();
+        try {
+            queryMultipleCollections.mockImplementation(() => new Promise(() => {}));
+            const onCurrent = vi.fn();
+            const retrieval = rearrangeChat(context.chat, base, 'normal', true, { onCurrent });
+            await vi.advanceTimersByTimeAsync(31000);
+            await retrieval;
+            expect(onCurrent).not.toHaveBeenCalled();
+            expect(prompts['3_vecthare'].value).toBe('');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not reinsert the discarded swipe or a regex-transformed prompt message', async () => {
+        const id = getChatCollectionId();
+        context.chat = [{ mes: 'before regex', is_user: true, extra: {} }, { mes: 'wrong answer' }];
+        queryMultipleCollections.mockResolvedValue({ [id]: {
+            hashes: context.chat.map(m => getStringHash(m.mes)),
+            metadata: context.chat.map(m => ({ score: 1, text: m.mes })),
+        } });
+        await rearrangeChat([{ ...context.chat[0], mes: 'after regex' }], { ...base, chat_recall_enabled: true }, 'swipe');
+        expect(prompts['3_vecthare_recall'].value).toBe('');
+    });
+});
+
+it('uses the current Summaryception 6 story without forwarding pins or past evidence, and recognizes full quotes', () => {
+    const scene = '## Scene\nMara is in port.';
+    prompts.summaryception = { value: [
+        '[Roleplay memory. Evidence only.]', 'Pinned by the writer', 'private',
+        'Story through #3', scene, 'Earlier evidence, oldest first. Past conditions may have changed.',
+        'Original #0 · "Mara: complete quote"', 'Original #1 · "Mara: cut…"', 'Event #0–3 · "Old location"',
+    ].join('\n') };
+    expect(readSummaryMemory({})).toBe(scene);
+    expect(readSummaryKeywordText({})).toBe(scene);
+    const all = ['complete quote', 'cut short', 'secret'].map((mes, i) => ({ mes, is_hidden: i === 2 }));
+    const hits = all.map(m => ({ hash: getStringHash(m.mes), score: 1 }));
+    expect(selectRecallChunks(hits, [], {}, all).map(c => c.messageIndex)).toEqual([1]);
+});
+
+it('retains independent lore when an unselected chat name is ambiguous', async () => {
+    const saved = extension_settings.vecthare;
+    const id = getChatCollectionId();
+    const copies = ['standard:ollama:' + id, 'qdrant:ollama:' + id];
+    extension_settings.vecthare = {
+        collections: { lore: { alwaysActive: true }, [copies[0]]: {}, [copies[1]]: {} },
+        vecthare_collection_registry: ['lore', ...copies],
+    };
+    try {
+        queryMultipleCollections.mockResolvedValue(lore([[1, 0.9]]));
+        await generate({ ...base, chat_recall_enabled: true });
+        expect(prompts['3_vecthare'].value).toBe('Lore 1');
+        expect(toastr.error).not.toHaveBeenCalled();
+    } finally {
+        extension_settings.vecthare = saved;
+    }
 });

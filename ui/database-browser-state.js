@@ -5,6 +5,7 @@
 // Browser state
 export const browserState = {
   isOpen: false,
+  epoch: 0,
   pluginAvailable: null,
   collections: [],
   selectedCollection: null,

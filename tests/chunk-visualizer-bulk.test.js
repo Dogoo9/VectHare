@@ -110,3 +110,45 @@ it('keeps collection-browser bulk controls separate when the visualizer is open 
     expect(el('#vecthare_bulk_disable').disabled).toBe(true);
     expect(browserAction).not.toHaveBeenCalled();
 });
+
+it('opens a chunk by keyboard and returns to the same row without losing draft text', () => {
+    const row = el('.vecthare-chunk-item');
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(el('.vecthare-reading')).not.toBeNull();
+    const field = el('#vecthare_chunk_text');
+    field.textContent = 'Draft';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    click('.vecthare-return');
+    expect(el('.vecthare-reading')).toBeNull();
+    expect(document.activeElement).toBe(row);
+    row.click();
+    expect(el('#vecthare_chunk_text').textContent).toBe('Draft');
+    expect(el('.vecthare-reading')).not.toBeNull();
+});
+
+it('saves edited text with a stable hash, keeping the original and draft when embedding fails', async () => {
+    const api = await import('../core/core-vector-api.js');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+        api.updateChunkText.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({});
+        click('.vecthare-chunk-item');
+        $('#vecthare_chunk_text').text('Revised\nmemory').trigger('input');
+        $('#vecthare_chunk_context').val('New detail').trigger('input');
+        click('[data-uid="chunk_1_1"]');
+        click('[data-uid="chunk_0_0"]');
+        expect(el('#vecthare_chunk_text').textContent).toBe('Revised\nmemory');
+        click('#vecthare_visualizer_save');
+        await vi.waitFor(() => expect(toastr.error).toHaveBeenCalled());
+        expect(el('#vecthare_chunk_text').textContent).toBe('Revised\nmemory');
+        expect(api.deleteVectorItems).not.toHaveBeenCalled();
+        expect(api.insertVectorItems).not.toHaveBeenCalled();
+        click('#vecthare_visualizer_save');
+        await vi.waitFor(() => expect(toastr.success).toHaveBeenCalled());
+        expect(api.updateChunkText).toHaveBeenCalledTimes(2);
+        expect(api.updateChunkText).toHaveBeenCalledWith('copy', 0, 'Revised\nmemory', settings);
+        expect(getChunkMetadata(0, copy).context).toBe('New detail');
+        expect(api.deleteVectorItems).not.toHaveBeenCalled();
+    } finally {
+        log.mockRestore();
+    }
+});

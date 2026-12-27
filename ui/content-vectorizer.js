@@ -2400,43 +2400,9 @@ async function startVectorization() {
         return;
     }
 
-    // Check if vectors already exist for this content (chat specifically)
-    if (currentContentType === 'chat' && source.sourceType === 'current') {
-        try {
-            const { doesChatHaveVectors } = await import('../core/collection-loader.js');
-            const existing = await doesChatHaveVectors(currentSettings);
-
-            if (existing.hasVectors && existing.chunkCount > 0) {
-                const confirmed = await callGenericPopup(
-                    `<div style="text-align: center;">
-                        <p>This chat already has <strong>${existing.chunkCount} chunks</strong> vectorized.</p>
-                        <p style="margin-top: 10px;">What would you like to do?</p>
-                    </div>`,
-                    POPUP_TYPE.CONFIRM,
-                    '',
-                    {
-                        okButton: 'Replace All',
-                        cancelButton: 'Cancel',
-                    }
-                );
-
-                if (!confirmed) {
-                    return;
-                }
-
-                // User wants to replace - purge existing first
-                const { purgeVectorIndex } = await import('../core/core-vector-api.js');
-                const { unregisterCollection } = await import('../core/collection-loader.js');
-                await purgeVectorIndex(existing.collectionId, currentSettings);
-                unregisterCollection(existing.collectionId);
-                toastr.info('Cleared existing vectors', 'VectHare');
-            }
-        } catch (e) {
-            console.warn('VectHare: Could not check for existing vectors:', e);
-            // Continue anyway
-        }
-    }
-
+    const contentType = currentContentType;
+    const settings = { ...currentSettings };
+    const t = getContext()?.t ?? String.raw;
     const btn = $('#vecthare_cv_vectorize');
     btn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> Vectorizing...');
 
@@ -2445,10 +2411,14 @@ async function startVectorization() {
         const { vectorizeContent } = await import('../core/content-vectorization.js');
 
         const result = await vectorizeContent({
-            contentType: currentContentType,
-            source: source,
-            settings: currentSettings,
+            contentType, source, settings,
+            confirmReplace: (count, key) => callGenericPopup(
+                `<p>${escapeHtml(t`Replace this chat index? Obsolete chunks will be deleted permanently.`)}</p>
+                 <p>${escapeHtml(key)} · ${count}</p>`,
+                POPUP_TYPE.CONFIRM, '', { okButton: t`Replace All`, cancelButton: t`Cancel` },
+            ),
         });
+        if (result.cancelled) return;
 
         toastr.success(`Vectorized ${result.chunkCount} chunks`, 'VectHare');
         closeContentVectorizer();
@@ -2459,15 +2429,14 @@ async function startVectorization() {
         // Check for dimension mismatch error and provide helpful guidance
         if (e.message.includes('dimension mismatch') || e.message.includes('Vector dimension error')) {
             toastr.error(
-                'Vector dimension mismatch detected. You likely switched embedding models. ' +
-                'Please delete this collection in Database Browser and try again.',
+                t`Vector dimensions differ. Select the original embedding model or rebuild in a new collection.`,
                 'VectHare - Dimension Mismatch',
                 { timeOut: 10000 }
             );
         } else {
-            toastr.error('Vectorization failed: ' + e.message, 'VectHare');
+            toastr.error(escapeHtml(t`Vectorization failed: ${e.message}`), 'VectHare');
         }
-
+    } finally {
         btn.prop('disabled', false).html('<i class="fa-solid fa-bolt"></i> Vectorize');
     }
 }

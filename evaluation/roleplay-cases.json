@@ -1,0 +1,16 @@
+[
+    { "query": "brass key", "source": "Mara hid the brass key inside the blue teapot.", "distractor": "The key opens the cabinet full of brass ornaments." },
+    { "query": "red dragon", "source": "The red dragon was hiding under the ruined citadel.", "distractor": "The dragon stole the red scarf." },
+    { "query": "winter rose", "source": "The winter rose is the password for entrance to the vault.", "distractor": "The tide rose last winter." },
+    { "query": "black pearl", "source": "Our black pearl is in the jeweller's strongbox.", "distractor": "Pearl wore a black jacket." },
+    { "query": "Mara's wound", "source": "Mara’s wound healed before we crossed the sea.", "distractor": "Mara felt tired after hours of walking." },
+    { "query": "locksmith Sable", "source": "The locksmith Sable broke her oath before dawn.", "distractor": "Rowan had sworn an oath to his friend Sable." },
+    { "query": "North Quay", "source": "The ferry leaves North Quay at dusk.", "distractor": "It was still winter back in the north." },
+    { "query": "emerald pendant", "source": "Rowan now has the emerald pendant.", "distractor": "Ivo put on a pendant made of silver." },
+    { "query": "Élodie", "source": "Élodie sent the invitation to the prince.", "distractor": "Elodie is the name of a different ship." },
+    { "query": "钥匙", "source": "她把钥匙放进了蓝色的茶壶里。", "distractor": "她把项链放进了黑色的盒子。" },
+    { "query": "急須", "source": "鍵は青い急須の中にある。", "distractor": "財布は机の上にある。" },
+    { "query": "Алексей", "source": "Алексей вернулся в порт утром.", "distractor": "Анна ждала его у моста." },
+    { "query": "سارة", "source": "عادت سارة إلى الميناء مساءً.", "distractor": "ذهبت نور إلى السوق صباحًا." },
+    { "query": "อัญมณี", "source": "เธอมีอัญมณีสีแดง", "distractor": "เขามีกำไลทอง" }
+]

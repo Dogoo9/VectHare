@@ -915,8 +915,6 @@ export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], 
     const recentMessages = recent.map(m => m.mes || '');
     const messageRoles = recent.map(m => m.is_system ? 'system' : m.is_user ? 'user' : 'assistant');
     const lastMessage = chat[chat.length - 1] || {};
-    //currentCharacterId: metadata.currentCharacterId || null,
-    //currentChatId: metadata.currentChatId || null,
 
     // Extract speakers from recent messages
     const messageSpeakers = recent.map(m => {
@@ -944,7 +942,7 @@ export function buildSearchContext(chat, contextWindow = 10, activeChunks = [], 
         activeLorebookEntries: metadata.activeLorebookEntries || [], // Active lorebook entries
         isGroupChat: metadata.isGroupChat || false,                  // Whether this is a group chat
         currentCharacter: metadata.currentCharacter || null,         // Current character name (for expressions extension)
-        currentCharacterId: metadata.currentCharacterId || null,     // FIX: Pass character ID for character lock checks
+        currentCharacterId: metadata.currentCharacterId ?? null,     // FIX: Pass character ID for character lock checks
         currentChatId: metadata.currentChatId || null,               // FIX: Pass chat ID for chat lock checks
 
         // Context for chunk-only conditionals (set per-chunk during evaluation)

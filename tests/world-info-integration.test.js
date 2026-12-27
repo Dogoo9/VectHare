@@ -10,12 +10,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // Mock dependencies - paths relative to the module under test (core/world-info-integration.js)
 vi.mock('../core/../../../../extensions.js', () => ({
     extension_settings: {},
-    getContext: vi.fn(() => ({
+    getContext: vi.fn().mockReturnValue({
         chat: [],
         groupId: null,
         name2: 'TestCharacter',
         characterId: 'char123',
-    })),
+    }),
 }));
 
 vi.mock('../core/../../../../../script.js', () => ({
@@ -72,10 +72,10 @@ vi.mock('../core/../../../../world-info.js', () => ({
 }));
 
 import { getContext } from '../core/../../../../extensions.js';
-import { setExtensionPrompt, getCurrentChatId, eventSource } from '../core/../../../../../script.js';
+import { setExtensionPrompt, eventSource } from '../core/../../../../../script.js';
 import { queryCollection } from '../core/core-vector-api.js';
 import { getCollectionMeta, isCollectionEnabled, shouldCollectionActivate, applyChatCollectionPolicy, getChatCollectionPolicy } from '../core/collection-metadata.js';
-import { parseRegistryKey, buildLorebookCollectionId } from '../core/collection-ids.js';
+import { buildLorebookCollectionId } from '../core/collection-ids.js';
 import { buildSearchContext } from '../core/conditional-activation.js';
 import { loadWorldInfo } from '../core/../../../../world-info.js';
 
@@ -191,6 +191,15 @@ describe('getSemanticWorldInfoEntries', () => {
         expect(result[0].vectorActivated).toBe(true);
     });
 
+    it('keeps both namespaces for same-name books and loads the live book once', async () => {
+        const ids = ['qdrant:transformers:lorebook_global_test', 'standard:ollama:lorebook_global_test'];
+        loadWorldInfo.mockResolvedValue({ entries: { 7: { uid: 7, content: 'Mara' }, 8: { uid: 8, content: 'Rowan' } } });
+        queryCollection.mockImplementation(async id => ({ metadata: [{ uid: id === ids[0] ? 7 : 8, score: 1 }] }));
+        const rows = await getSemanticWorldInfoEntries(['port'], [], { ...liveSettings, vecthare_collection_registry: ids });
+        expect(rows.map(row => row.registryKey).sort()).toEqual([...ids].sort());
+        expect(loadWorldInfo).toHaveBeenCalledOnce();
+    });
+
     it('widens the Qdrant query for all entries but still caps the top live hits per lorebook', async () => {
         const settings = {
             enabled_world_info: true,
@@ -215,10 +224,10 @@ describe('getSemanticWorldInfoEntries', () => {
         const entries = await getSemanticWorldInfoEntries(['all fifteen topics'], [{ uid: 13 }], settings);
 
         expect(queryCollection).toHaveBeenCalledWith(
-            'lorebook_global_test',
+            'qdrant:transformers:lorebook_global_test',
             'all fifteen topics',
             15,
-            settings,
+            { ...settings, native_score_threshold: 0.3 },
         );
         expect(entries.map(entry => entry.uid)).toEqual([13, 12, 11]);
     });
@@ -493,7 +502,7 @@ describe('getSemanticWorldInfoEntries', () => {
             { lorebooksOnly: true }
         );
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_selected', 'query', 3, expect.objectContaining(settings));
     });
 
     it('includes manually selected lorebooks missing from the registry', async () => {
@@ -504,7 +513,7 @@ describe('getSemanticWorldInfoEntries', () => {
         await getSemanticWorldInfoEntries(['query'], [], settings);
 
         expect(queryCollection).toHaveBeenCalledOnce();
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_manual', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_manual', 'query', 3, expect.objectContaining(settings));
     });
 
     it('should suppress other lorebooks when an exclusive lorebook passes activation', async () => {
@@ -527,7 +536,7 @@ describe('getSemanticWorldInfoEntries', () => {
         await getSemanticWorldInfoEntries(['query'], [], settings);
 
         expect(queryCollection).toHaveBeenCalledTimes(1);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_exclusive', 'query', 3, expect.objectContaining(settings));
     });
 
     it('should handle query errors gracefully', async () => {
@@ -563,7 +572,7 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg3\nmsg4\nmsg5',
             expect.any(Number),
-            settings
+            expect.objectContaining(settings)
         );
     });
 
@@ -585,7 +594,7 @@ describe('getSemanticWorldInfoEntries', () => {
             expect.any(String),
             'msg4\nmsg5',
             expect.any(Number),
-            settings
+            expect.objectContaining(settings)
         );
     });
 
@@ -902,6 +911,26 @@ describe('applySemanticEntriesToPrompt', () => {
         loadWorldInfo.mockRejectedValue(new Error('World Info unavailable in default test setup'));
     });
 
+    it('discards late responses from a superseded scan', async () => {
+        let started;
+        let finish;
+        const waiting = new Promise(resolve => { started = resolve; });
+        queryCollection.mockImplementationOnce(() => new Promise(resolve => {
+            finish = resolve;
+            started();
+        }));
+        const pending = applySemanticEntriesToPrompt([{ mes: 'test' }], {
+            enabled_world_info: true, vecthare_collection_registry: ['lorebook_global_test'],
+        });
+        await waiting;
+        beginWorldInfoScan('quiet');
+        await expect(pending).resolves.toEqual([]);
+        finish({ metadata: [{ uid: 1, text: 'stale', score: 1 }] });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(setExtensionPrompt).toHaveBeenCalledTimes(1);
+        expect(setExtensionPrompt.mock.calls[0][1]).toBe('');
+    });
+
     it('clears old prompt content when settings are unavailable', async () => {
         await applySemanticEntriesToPrompt([], null);
 
@@ -969,7 +998,7 @@ describe('applySemanticEntriesToPrompt', () => {
             hashes: [1], metadata: [{ uid: 'weak', text: 'Low score', score: 0.1 }],
         });
         await applySemanticEntriesToPrompt([{ mes: 'old' }, { mes: 'first' }, { mes: 'second' }], settings);
-        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_test', 'first\nsecond', 3, settings);
+        expect(queryCollection).toHaveBeenCalledWith('lorebook_global_test', 'first\nsecond', 3, expect.objectContaining({ ...settings, embedding_signal: expect.anything() }));
         expect(buildSearchContext.mock.lastCall[1]).toBe(75);
         expect(setExtensionPrompt).toHaveBeenLastCalledWith('vecthare_world_info', 'Low score', 0, 0, false);
     });
@@ -996,7 +1025,7 @@ describe('applySemanticEntriesToPrompt', () => {
             expect.any(String),
             'User message',
             expect.any(Number),
-            settings
+            expect.objectContaining({ ...settings, embedding_signal: expect.anything() })
         );
     });
 

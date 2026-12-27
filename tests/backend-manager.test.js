@@ -1,11 +1,5 @@
 /**
  * Backend Manager Unit Tests
- * Tests for metrics tracking and utility functions
- *
- * Note: Tests that require mocking backend classes are limited due to ESM module
- * constraints. The focus here is on the metrics tracking functionality which
- * doesn't require mocking backend implementations.
- *
  * @vitest-environment jsdom
  */
 
@@ -55,8 +49,15 @@ vi.mock('../core/constants.js', () => ({
     VECTOR_LIST_LIMIT: 10000,
 }));
 
-// Import the module under test - only the functions we can test without backend mocks
+vi.mock('../../../../user.js', () => ({ accountsEnabled: true, currentUser: { handle: 'one' } }));
+
+import { currentUser } from '../../../../user.js';
+import { StandardBackend } from '../backends/standard.js';
+import { QdrantBackend } from '../backends/qdrant.js';
 import {
+    getBackend,
+    initializeBackend,
+    isBackendAvailable,
     resetBackendHealth,
     invalidateBackendHealth,
     recordQuery,
@@ -70,6 +71,150 @@ import {
 // =============================================================================
 // BACKEND MANAGER TESTS
 // =============================================================================
+
+function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
+
+describe('Backend connections', () => {
+    let initialize, health, qdrantInit, qdrantHealth;
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        resetBackendHealth();
+        currentUser.handle = 'one';
+        initialize = vi.spyOn(StandardBackend.prototype, 'initialize').mockResolvedValue();
+        health = vi.spyOn(StandardBackend.prototype, 'healthCheck').mockResolvedValue(true);
+        qdrantInit = vi.spyOn(QdrantBackend.prototype, 'initialize').mockResolvedValue();
+        qdrantHealth = vi.spyOn(QdrantBackend.prototype, 'healthCheck').mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+        resetBackendHealth();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+    });
+
+    it('shares cold starts and periodic health rechecks across chat, availability and alias callers', async () => {
+        const calls = Array.from({ length: 32 }, () => getBackend({}));
+        const results = await Promise.all([...calls, initializeBackend('vectra', {})]);
+        expect(new Set(results).size).toBe(1);
+        expect(initialize).toHaveBeenCalledTimes(1);
+        expect(health).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(59999);
+        expect(await isBackendAvailable('standard', {})).toBe(true);
+        expect(health).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(1);
+        expect(await Promise.all([isBackendAvailable('vectra', {}), getBackend({})])).toEqual([true, results[0]]);
+        expect(health).toHaveBeenCalledTimes(2);
+        expect(initialize).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts a shared failure once, honors each caller’s error policy and retries after two seconds', async () => {
+        const failures = () => getBackendMetrics().backends.find(b => b.name === 'standard')?.healthChecksFailed ?? 0;
+        const before = failures();
+        health.mockResolvedValueOnce(false);
+        const available = isBackendAvailable('standard', {});
+        const strict = getBackend({}).catch(error => error);
+        expect(await available).toBe(false);
+        const error = await strict;
+        expect(error.message).toMatch(/failed health check/);
+        invalidateBackendHealth('standard', error);
+        vi.advanceTimersByTime(1999);
+        expect(await isBackendAvailable('standard', {})).toBe(false);
+        await expect(getBackend({})).rejects.toBe(error);
+        expect(failures()).toBe(before + 1);
+        expect(health).toHaveBeenCalledTimes(1);
+        expect(getBackendMetrics().activeBackends).toEqual([]);
+
+        vi.advanceTimersByTime(1);
+        expect(await isBackendAvailable('standard', {})).toBe(true);
+        expect(initialize).toHaveBeenCalledTimes(2);
+        expect(health).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops an expired instance on a failed recheck and allows manual recovery', async () => {
+        const original = await getBackend({});
+        health.mockRejectedValueOnce(new Error('offline'));
+        vi.advanceTimersByTime(60000);
+        expect(await isBackendAvailable('standard', {})).toBe(false);
+        expect(getBackendMetrics().activeBackends).toEqual([]);
+        expect(initialize).toHaveBeenCalledTimes(1);
+        resetBackendHealth('vectra');
+        expect(await getBackend({})).not.toBe(original);
+        expect(initialize).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps Qdrant failures scoped to the effective connection and ignores unrelated settings', async () => {
+        const settings = { vector_backend: 'qdrant' };
+        qdrantInit.mockRejectedValueOnce(new Error('offline'));
+        expect(await isBackendAvailable('qdrant', settings)).toBe(false);
+        expect(await isBackendAvailable('qdrant', { ...settings, qdrant_port: 6333 })).toBe(false);
+        expect(qdrantInit).toHaveBeenCalledTimes(1);
+        expect(qdrantHealth).not.toHaveBeenCalled();
+
+        settings.qdrant_host = 'local.test';
+        const local = await getBackend(settings);
+        expect(await getBackend({ ...settings, source: 'test', qdrant_url: 'https://unused.test' })).toBe(local);
+        settings.qdrant_port = 6334;
+        expect(await getBackend(settings)).not.toBe(local);
+        Object.assign(settings, { qdrant_use_cloud: true, qdrant_url: 'https://cloud.test', qdrant_api_key: 'secret1' });
+        const cloud = await getBackend(settings);
+        settings.qdrant_api_key = 'secret2';
+        expect(await getBackend(settings)).not.toBe(cloud);
+        settings.qdrant_url = 'https://other.test';
+        await getBackend(settings);
+        expect(qdrantInit).toHaveBeenCalledTimes(6);
+        expect(JSON.stringify(getBackendMetrics())).not.toContain('secret');
+    });
+
+    it('rejects a superseded Qdrant request and preserves the replacement connection', async () => {
+        const gate = deferred();
+        qdrantHealth.mockReturnValueOnce(gate.promise);
+        const settings = { vector_backend: 'qdrant', qdrant_host: 'old.test' };
+        const stale = getBackend(settings).catch(error => error);
+        await Promise.resolve();
+        settings.qdrant_host = 'new.test';
+        const current = await getBackend(settings);
+        gate.resolve(true);
+        const error = await stale;
+        expect(error.message).toMatch(/connection changed/);
+        invalidateBackendHealth('qdrant', error);
+        expect(await getBackend(settings)).toBe(current);
+        expect(qdrantInit).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['reset', 'reset all', 'invalidate'])('detaches work in progress on %s', async action => {
+        const gate = deferred();
+        initialize.mockReturnValueOnce(gate.promise);
+        const stale = isBackendAvailable('standard', {});
+        if (action === 'invalidate') invalidateBackendHealth('standard');
+        else resetBackendHealth(action === 'reset' ? 'vectra' : null);
+        const current = await getBackend({});
+        gate.resolve();
+        expect(await stale).toBe(false);
+        expect(await getBackend({})).toBe(current);
+        expect(initialize).toHaveBeenCalledTimes(2);
+    });
+
+    it('never reuses a different account’s connection or initializes one during a read-only inspection', async () => {
+        const settings = { vector_backend: 'qdrant' };
+        const original = await getBackend(settings);
+        currentUser.handle = 'two';
+        expect(await getBackend({ ...settings, _storageReadOnly: true })).not.toBe(original);
+        expect(qdrantInit).toHaveBeenCalledTimes(1);
+        expect(await getBackend(settings)).not.toBe(original);
+        expect(qdrantInit).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects unknown names without reading inherited properties', async () => {
+        expect(await isBackendAvailable('constructor', {})).toBe(false);
+        await expect(getBackend({}, '__proto__')).rejects.toThrow('Unknown backend');
+    });
+});
 
 describe('Backend Manager', () => {
     beforeEach(() => {

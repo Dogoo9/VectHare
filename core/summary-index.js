@@ -7,7 +7,7 @@ import { COLLECTION_PREFIXES } from './collection-ids.js';
 import { currentChatOwner } from './chat-cleanup.js';
 import { getCollectionMeta, setCollectionMeta } from './collection-metadata.js';
 import { registerCollection, deleteCollection } from './collection-loader.js';
-import { getSavedHashes, insertVectorItems, deleteVectorItems, queryCollection } from './core-vector-api.js';
+import { embeddingBatchSize, getSavedHashes, insertVectorItems, deleteVectorItems, queryCollection } from './core-vector-api.js';
 
 const pending = new Map();
 
@@ -74,12 +74,10 @@ export function openSummaryIndex(settings, bankKey) {
                 const existing = new Set(hashes.map(String));
                 const missing = [...items.values()].filter(item => !existing.has(String(item.hash)));
                 const stale = hashes.filter(hash => !items.has(String(hash)));
-                if (stale.length) await deleteVectorItems(key, stale, options);
                 let done = items.size - missing.length;
                 progress?.(done, items.size);
-                if (!missing.length) return;
-                registerCollection(key);
-                const batch = ['transformers', 'ollama'].includes(source) ? 1 : 16;
+                if (missing.length) registerCollection(key);
+                const batch = embeddingBatchSize(settings, 16);
                 for (let i = 0; i < missing.length; i += batch) {
                     signal?.throwIfAborted();
                     const rows = missing.slice(i, i + batch).map(({ hash, text }) => ({ hash, text }));
@@ -87,6 +85,9 @@ export function openSummaryIndex(settings, bankKey) {
                     done += rows.length;
                     progress?.(done, items.size);
                 }
+                // A failed replacement must leave the previous index intact.
+                signal?.throwIfAborted();
+                if (stale.length && this.enabled) await deleteVectorItems(key, stale, options);
             });
         },
         async search(snippets, query, signal) {
@@ -95,16 +96,18 @@ export function openSummaryIndex(settings, bankKey) {
             if (!items.size || !query.trim()) return [];
             const results = await queryCollection(key, query, 10, { ...routed, embedding_signal: signal });
             signal?.throwIfAborted();
-            const matches = [];
+            if (!this.enabled) return [];
+            const matches = new Set();
             for (const [i, hash] of results.hashes.entries()) {
                 const item = items.get(String(hash));
                 const meta = results.metadata[i];
                 // Neither stale vectors nor backend-supplied text are authoritative.
                 // Native ST filters by threshold on the server and omits scores.
                 if (!item || meta?.text !== item.text) continue;
-                matches.push(item.id);
+                if (Number.isFinite(meta.score) && meta.score < (settings.score_threshold ?? 0)) continue;
+                matches.add(item.id);
             }
-            return matches;
+            return [...matches];
         },
     };
 }

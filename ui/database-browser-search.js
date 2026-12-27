@@ -5,17 +5,13 @@
 import {
     queryMultipleCollections,
 } from "../core/core-vector-api.js";
-import {
-    getCollectionMeta,
-} from "../core/collection-metadata.js";
 import { icons } from "./icons.js";
-import { openVisualizer } from "./chunk-visualizer.js";
 import { escapeHtml } from "../utils/html.js";
-import { qdrantTarget } from '../backends/qdrant.js';
-import { pluginRequest } from '../backends/similharity-backend.js';
-import { logger } from '../utils/logger.js';
 import { browserState } from "./database-browser-state.js";
-import { findCollectionByKey } from "./database-browser.js";
+import { browserChunkPages, browserCollectionSettings } from "./browser-chunks.js";
+
+let scanController;
+let searchRequest = 0;
 
 // Event binding flags (module-level for proper reset on modal close)
 let searchEventsBound = false;
@@ -23,6 +19,14 @@ let searchEventsBound = false;
 /** Lets the next open re-bind events after the modal was rebuilt. */
 export function resetSearchEventsBound() {
   searchEventsBound = false;
+  if (browserState.isSearching) $("#vecthare_search_results").empty();
+  if (scanController) $("#vecthare_keyword_tags").empty();
+  scanController?.abort();
+  scanController = null;
+  searchRequest++;
+  browserState.isSearching = false;
+  $("#vecthare_search_btn").prop("disabled", false).html(`${icons.search(16)} Search`);
+  $("#vecthare_scan_keywords").prop("disabled", false).html('<i class="fa-solid fa-sync"></i> Scan');
 }
 
 // ============================================================================
@@ -59,6 +63,8 @@ export function bindSearchEvents() {
  * Scans all collections for keywords
  */
 async function scanKeywords() {
+  scanController?.abort();
+  const controller = scanController = new AbortController();
   const $btn = $("#vecthare_scan_keywords");
   const $tags = $("#vecthare_keyword_tags");
 
@@ -77,33 +83,23 @@ async function scanKeywords() {
 
     for (const collection of collectionsToScan) {
       try {
-        const response = await pluginRequest('/chunks/list', { body: {
-            backend: collection.backend || "vectra",
-            ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
-            source: collection.source || "transformers",
-            model: collection.model || "",
-            limit: 500,
-          } });
-
-        if (!response.ok) continue;
-
-        const data = await response.json();
-        const items = data.items || [];
-
-        for (const item of items) {
-          const keywords = item.metadata?.keywords || item.keywords || [];
-          for (const kw of keywords) {
-            const text = (typeof kw === 'object' ? kw.text : kw)?.toLowerCase();
-            if (text) {
-              keywordCounts.set(text, (keywordCounts.get(text) || 0) + 1);
+        if (controller.signal.aborted) return;
+        const settings = browserCollectionSettings(collection, browserState.settings);
+        for await (const items of browserChunkPages(collection, settings, controller.signal)) {
+          for (const item of items) {
+            for (const kw of item.metadata?.keywords || item.keywords || []) {
+              const text = (typeof kw === 'string' ? kw : kw?.text)?.toLowerCase();
+              if (text) keywordCounts.set(text, (keywordCounts.get(text) || 0) + 1);
             }
           }
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         console.warn(`VectHare: Failed to scan keywords from ${collection.id}:`, err);
       }
     }
 
+    if (controller.signal.aborted) return;
     // Sort by count and store
     browserState.availableKeywords = Array.from(keywordCounts.entries())
       .sort((a, b) => b[1] - a[1])
@@ -121,7 +117,10 @@ async function scanKeywords() {
     $tags.html('<span class="vecthare-keyword-hint vecthare-error">Scan failed</span>');
     toastr.error("Failed to scan keywords", "VectHare");
   } finally {
-    $btn.prop("disabled", false).html('<i class="fa-solid fa-sync"></i> Scan');
+    if (controller === scanController) {
+      scanController = null;
+      $btn.prop("disabled", false).html('<i class="fa-solid fa-sync"></i> Scan');
+    }
   }
 }
 
@@ -263,6 +262,7 @@ function readSearchLimit(selector, integer = false) {
  * Performs semantic search across collections
  */
 async function performSearch() {
+  if (browserState.isSearching) return;
   const query = $("#vecthare_semantic_search").val().trim();
   if (!query) {
     toastr.warning("Please enter a search query", "VectHare");
@@ -274,14 +274,9 @@ async function performSearch() {
   const enabledOnly = $("#vecthare_search_enabled_only").is(":checked");
 
   // Get collection IDs to search
-  let collectionIds = browserState.collections.map((c) => c.id);
-
-  if (enabledOnly) {
-    collectionIds = collectionIds.filter((id) => {
-      const collection = browserState.collections.find((c) => c.id === id);
-      return collection && collection.enabled;
-    });
-  }
+  const collectionIds = browserState.collections.filter(c => !enabledOnly || c.enabled).map(c => c.id);
+  const request = ++searchRequest;
+  browserState.searchResults = null;
 
   if (collectionIds.length === 0) {
     $("#vecthare_search_results").html(`
@@ -314,6 +309,7 @@ async function performSearch() {
       browserState.settings,
     );
 
+    if (request !== searchRequest) return;
     // Hybrid scores are calculated after the backend query. Native vector
     // search already applied the threshold and may omit similarity scores.
     const results = filterSearchResults(rawResults, metadata => {
@@ -326,17 +322,20 @@ async function performSearch() {
     const filteredResults = filterResultsByKeywords(results);
     renderSearchResults(filteredResults, query, results);
   } catch (error) {
+    if (request !== searchRequest) return;
     console.error("VectHare: Search failed", error);
     $("#vecthare_search_results").html(`
             <div class="vecthare-search-error">
-                ${icons.x(24)} Search failed: ${error.message}
+                ${icons.x(24)} Search failed: ${escapeHtml(error.message)}
             </div>
         `);
   } finally {
-    browserState.isSearching = false;
-    $("#vecthare_search_btn")
+    if (request === searchRequest) {
+      browserState.isSearching = false;
+      $("#vecthare_search_btn")
       .prop("disabled", false)
-      .html(`${icons.search(16)} Search`);
+        .html(`${icons.search(16)} Search`);
+    }
   }
 }
 
@@ -390,7 +389,7 @@ function renderSearchResults(results, query, originalResults = null) {
     );
     const collectionName = collection?.name || collectionId;
     // Use registryKey for unique identification (source:id format)
-    const uniqueKey = collection.registryKey || collection.id;
+    const uniqueKey = collection?.registryKey || collectionId;
 
     html += `
             <div class="vecthare-search-collection">
@@ -438,7 +437,7 @@ function renderSearchResults(results, query, originalResults = null) {
       }
 
       html += `
-                <div class="vecthare-search-result" data-collection="${collectionId}" data-hash="${collectionResults.hashes[i]}">
+                <div class="vecthare-search-result" data-collection="${escapeHtml(collectionId)}" data-hash="${escapeHtml(collectionResults.hashes[i])}">
                     ${scoreDisplay}
                     <div class="vecthare-search-result-content">
                         <div class="vecthare-search-result-text">${escapeHtml(preview)}</div>
@@ -446,95 +445,17 @@ function renderSearchResults(results, query, originalResults = null) {
                     </div>
                 </div>
 
-                <button class="vecthare-btn-sm vecthare-action-visualize"
-                        data-collection-key="${uniqueKey}"
-                        data-backend="${collection.backend}"
-                        data-source="${collection.source || "transformers"}"
-                        title="View and edit chunks in this collection">
-                    ${icons.eye(16)} View Chunks
-                </button>
             `;
     }
+    if (collection) html += `
+        <button class="vecthare-btn-sm vecthare-action-visualize"
+                data-collection-key="${escapeHtml(uniqueKey)}"
+                title="View and edit chunks in this collection">
+            ${icons.eye(16)} View Chunks
+        </button>`;
 
     html += `</div></div>`;
   }
 
   $("#vecthare_search_results").html(html);
-  // sloppy, temporary fix to replicate OG chunk link functionality (1091)
-  $(".vecthare-action-visualize")
-    .off("click")
-    .on("click", async function (e) {
-      logger.debug("test");
-      e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
-      const collection = findCollectionByKey(collectionKey);
-
-      if (!collection) return;
-
-      try {
-        toastr.info("Loading chunks...", "VectHare");
-
-        // Use the collection's actual backend, not the global setting
-        // This ensures we query Standard collections with Standard backend, etc.
-        if (!collection.backend) {
-          toastr.error(
-            "Collection has no backend defined - this is a bug",
-            "VectHare",
-          );
-          console.error("VectHare: Collection missing backend:", collection);
-          return;
-        }
-
-        const collectionSettings = {
-          ...browserState.settings,
-          vector_backend: collection.backend,
-          collection_locator: getCollectionMeta(collection.registryKey).storageLocator || { backend: collection.backend, source: collection.source, model: collection.model ?? "", collectionId: collection.id },
-        };
-
-        // Use unified plugin endpoint
-        const response = await pluginRequest('/chunks/list', { body: {
-            backend: collection.backend || "vectra",
-            ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
-            source: collection.source || "transformers",
-            model: collection.model || "",
-            limit: 1000, // Get first 1000 chunks
-          } });
-
-        if (!response.ok) {
-          throw new Error(`Failed to list chunks: ${response.statusText}`);
-        }
-
-        const data = await response.json();
-        const results = data.items || [];
-
-        if (!results || results.length === 0) {
-          toastr.warning("No chunks found in this collection", "VectHare");
-          return;
-        }
-
-        // Format chunks for visualizer
-        const chunks = results.map((item, idx) => ({
-          hash: item.hash,
-          index: item.index ?? idx,
-          text: item.text || item.metadata?.text || "No text available",
-          score: 1.0,
-          similarity: 1.0,
-          messageAge: item.metadata?.messageAge,
-          decayApplied: false,
-          decayMultiplier: 1.0,
-          metadata: item.metadata, // Pass through all metadata including keywords
-        }));
-
-        // Pass collection-specific settings so visualizer uses correct backend for edits/deletes
-        // Include collection type so visualizer knows if this is a chat (for Scenes tab)
-        openVisualizer(
-          { chunks, collectionType: collection.type },
-          collection.id,
-          collectionSettings,
-        );
-      } catch (error) {
-        console.error("VectHare: Failed to load chunks", error);
-        toastr.error(`Failed to load chunks: ${error.message}`, "VectHare");
-      }
-    });
 }

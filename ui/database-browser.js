@@ -19,7 +19,6 @@ import {
     deleteCollection,
 } from "../core/collection-loader.js";
 import {
-    cleanupOrphanedMeta,
     getCollectionMeta,
     getCollectionActivationSummary,
     getCollectionDecaySummary,
@@ -44,7 +43,8 @@ import {
     convertToPNG,
 } from "../core/png-export.js";
 import { escapeHtml } from "../utils/html.js";
-import { qdrantTarget } from '../backends/qdrant.js';
+import { browserCollectionSettings, browserChunkPages } from './browser-chunks.js';
+import { bindTabs, bindModal } from './navigation.js';
 import { pluginRequest } from '../backends/similharity-backend.js';
 import { logger } from '../utils/logger.js';
 import { browserState } from "./database-browser-state.js";
@@ -53,23 +53,21 @@ import { openRenameDialog, openModelSwitcher } from "./collection-dialogs.js";
 import { bindSearchEvents, resetSearchEventsBound } from "./database-browser-search.js";
 import { renderBulkList, bindBulkEvents, resetBulkEventsBound } from "./database-browser-bulk.js";
 
-// Plugin availability cache
-let pluginAvailable = null;
+let closeFocus;
+let loadController;
+let loadSequence = 0;
 
 /**
  * Check if the Similharity plugin is available
  * @returns {Promise<boolean>}
  */
 async function checkPluginAvailable() {
-  if (pluginAvailable !== null) return pluginAvailable;
-
   try {
     const response = await pluginRequest('/health');
-    pluginAvailable = response.ok;
+    return response.ok;
   } catch {
-    pluginAvailable = false;
+    return false;
   }
-  return pluginAvailable;
 }
 
 /**
@@ -92,23 +90,14 @@ export async function openDatabaseBrowser() {
 
   browserState.isOpen = true;
 
-  // Check plugin availability
-  browserState.pluginAvailable = await checkPluginAvailable();
-
-  // Create modal if it doesn't exist
-  if ($("#vecthare_database_browser_modal").length === 0) {
-    createBrowserModal();
-  }
-
-  // Show/hide plugin warning banner
+  const epoch = ++browserState.epoch;
+  if (!document.getElementById('vecthare_database_browser_modal')) createBrowserModal();
+  const modal = $('#vecthare_database_browser_modal').stop(true, true).show();
+  closeFocus = bindModal(modal[0], closeDatabaseBrowser);
+  const [available] = await Promise.all([checkPluginAvailable(), refreshCollections()]);
+  if (epoch !== browserState.epoch) return;
+  browserState.pluginAvailable = available;
   updatePluginWarningBanner();
-
-  // Load collections
-  await refreshCollections();
-
-  // Show modal
-  $("#vecthare_database_browser_modal").fadeIn(200);
-  logger.debug("VectHare Database Browser: Opened");
 }
 
 /**
@@ -127,7 +116,12 @@ function updatePluginWarningBanner() {
  * Closes the database browser modal
  */
 export function closeDatabaseBrowser() {
-  $("#vecthare_database_browser_modal").fadeOut(200);
+  browserState.epoch++;
+  loadSequence++;
+  loadController?.abort();
+  $('#vecthare_database_browser_modal').hide();
+  closeFocus?.();
+  closeFocus = null;
   browserState.isOpen = false;
   // Reset event bound flags for clean rebind on next open
   resetEventFlags();
@@ -148,12 +142,12 @@ function resetEventFlags() {
  */
 function createBrowserModal() {
   const modalHtml = `
-        <div id="vecthare_database_browser_modal" class="vecthare-modal">
+        <div id="vecthare_database_browser_modal" class="vecthare-modal" role="dialog" aria-modal="true" aria-labelledby="vecthare_browser_title">
             <div class="vecthare-modal-content vecthare-database-browser-content">
                 <!-- Header -->
                 <div class="vecthare-modal-header">
-                    <h3>🗃️ VectHare Database Browser</h3>
-                    <button class="vecthare-btn-icon" id="vecthare_browser_close">✕</button>
+                    <h3 id="vecthare_browser_title" data-i18n="Database Browser">Database Browser</h3>
+                    <button class="vecthare-btn-icon" id="vecthare_browser_close" data-vecthare-close title="Close" aria-label="Close" data-i18n="[title]Close;[aria-label]Close">✕</button>
                 </div>
 
                 <!-- Plugin Warning Banner (hidden by default, shown when plugin unavailable) -->
@@ -168,22 +162,22 @@ function createBrowserModal() {
                 </div>
 
                 <!-- Browser Tabs -->
-                <div class="vecthare-browser-tabs">
-                    <button class="vecthare-tab-btn active" data-tab="collections">
+                <div class="vecthare-browser-tabs" role="tablist" aria-labelledby="vecthare_browser_title">
+                    <button class="vecthare-tab-btn active" data-tab="collections" id="vecthare_btab_collections" role="tab" aria-controls="vecthare_tab_collections">
                         ${icons.folder(16)} Collections
                     </button>
-                    <button class="vecthare-tab-btn" data-tab="search">
+                    <button class="vecthare-tab-btn" data-tab="search" id="vecthare_btab_search" role="tab" aria-controls="vecthare_tab_search">
                         ${icons.search(16)} Search
                     </button>
-                    <button class="vecthare-tab-btn" data-tab="bulk">
-                        ${icons.listChecks(16)} Bulk Operations
+                    <button class="vecthare-tab-btn" data-tab="bulk" id="vecthare_btab_bulk" role="tab" aria-controls="vecthare_tab_bulk">
+                        ${icons.listChecks(16)} <span data-i18n="Bulk">Bulk</span>
                     </button>
                 </div>
 
                 <!-- Tab Content -->
                 <div class="vecthare-browser-content">
                     <!-- Collections Tab -->
-                    <div id="vecthare_tab_collections" class="vecthare-tab-content active">
+                    <div role="tabpanel" aria-labelledby="vecthare_btab_collections" id="vecthare_tab_collections" class="vecthare-tab-content active">
                         <!-- Scope Filters (V1-style) -->
                         <div class="vecthare-scope-filters">
                             <button class="vecthare-scope-filter active" data-scope="all" title="Show all collections">All</button>
@@ -225,7 +219,7 @@ function createBrowserModal() {
                         <!-- Search Box -->
                         <div class="vecthare-search-box">
                             <input type="text"
-                                   id="vecthare_collection_search"
+                                   id="vecthare_collection_search" aria-label="Search collections" data-i18n="[aria-label]Search collections"
                                    placeholder="Search collections..."
                                    autocomplete="off">
                         </div>
@@ -253,12 +247,12 @@ function createBrowserModal() {
                     </div>
 
                     <!-- Search Tab -->
-                    <div id="vecthare_tab_search" class="vecthare-tab-content">
+                    <div role="tabpanel" aria-labelledby="vecthare_btab_search" id="vecthare_tab_search" class="vecthare-tab-content">
                         <div class="vecthare-search-panel">
                             <!-- Search Input -->
                             <div class="vecthare-search-input-row">
                                 <input type="text"
-                                       id="vecthare_semantic_search"
+                                       id="vecthare_semantic_search" aria-label="Search across collections" data-i18n="[aria-label]Search across collections"
                                        class="vecthare-search-input"
                                        placeholder="Search across all collections..."
                                        autocomplete="off">
@@ -270,11 +264,11 @@ function createBrowserModal() {
                             <!-- Search Options -->
                             <div class="vecthare-search-options">
                                 <div class="vecthare-search-option">
-                                    <label>Results per collection:</label>
+                                    <label for="vecthare_search_topk">Results per collection:</label>
                                     <input type="number" id="vecthare_search_topk" value="5" min="1" max="50">
                                 </div>
                                 <div class="vecthare-search-option">
-                                    <label>Min score:</label>
+                                    <label for="vecthare_search_threshold">Min score:</label>
                                     <input type="number" id="vecthare_search_threshold" value="0.3" min="0" max="1" step="0.05">
                                 </div>
                                 <div class="vecthare-search-option">
@@ -295,11 +289,11 @@ function createBrowserModal() {
                                 </div>
                                 <div class="vecthare-keyword-filter-input-row">
                                     <input type="text"
-                                           id="vecthare_keyword_filter"
+                                           id="vecthare_keyword_filter" aria-label="Filter by keyword" data-i18n="[aria-label]Filter by keyword"
                                            class="vecthare-keyword-filter-input"
                                            placeholder="Filter by keywords (comma-separated)..."
                                            autocomplete="off">
-                                    <button id="vecthare_clear_keyword_filter" class="vecthare-btn-sm" title="Clear filter">
+                                    <button id="vecthare_clear_keyword_filter" class="vecthare-btn-sm" title="Clear filter" aria-label="Clear filter" data-i18n="[aria-label]Clear filter">
                                         ${icons.x(14)}
                                     </button>
                                 </div>
@@ -319,7 +313,7 @@ function createBrowserModal() {
                     </div>
 
                     <!-- Bulk Operations Tab -->
-                    <div id="vecthare_tab_bulk" class="vecthare-tab-content">
+                    <div role="tabpanel" aria-labelledby="vecthare_btab_bulk" id="vecthare_tab_bulk" class="vecthare-tab-content">
                         <div class="vecthare-bulk-panel">
                             <!-- Selection Info -->
                             <div class="vecthare-bulk-header">
@@ -331,7 +325,7 @@ function createBrowserModal() {
                                     <span id="vecthare_bulk_count">0 selected</span>
                                 </div>
                                 <div class="vecthare-bulk-filter">
-                                    <select id="vecthare_bulk_filter">
+                                    <select id="vecthare_bulk_filter" aria-label="Filter collections" data-i18n="[aria-label]Filter collections">
                                         <option value="all">All Collections</option>
                                         <option value="enabled">Enabled Only</option>
                                         <option value="disabled">Disabled Only</option>
@@ -375,6 +369,41 @@ function createBrowserModal() {
 /**
  * Binds event handlers for browser UI
  */
+async function viewCollection(event) {
+  event.stopPropagation();
+  const collection = findCollectionByKey(this.dataset.collectionKey);
+  if (!collection?.backend) return;
+  loadController?.abort();
+  const controller = loadController = new AbortController();
+  this.disabled = true;
+  try {
+    const settings = browserCollectionSettings(collection, browserState.settings);
+    const chunks = [];
+    for await (const page of browserChunkPages(collection, settings, controller.signal)) {
+      for (const item of page) {
+        chunks.push({
+          hash: item.hash ?? item.metadata?.hash,
+          index: item.index ?? item.metadata?.index ?? chunks.length,
+          text: item.text || item.metadata?.text || '',
+          score: 1, similarity: 1, messageAge: item.metadata?.messageAge,
+          decayApplied: false, decayMultiplier: 1, metadata: item.metadata,
+        });
+      }
+    }
+    if (controller.signal.aborted) return;
+    if (!chunks.length) {
+      toastr.warning('No chunks found in this collection', 'VectHare');
+      return;
+    }
+    openVisualizer({ chunks, collectionType: collection.type }, collection.id, settings);
+  } catch (error) {
+    if (!controller.signal.aborted) toastr.error(escapeHtml(error.message), 'VectHare');
+  } finally {
+    this.disabled = false;
+    if (loadController === controller) loadController = null;
+  }
+}
+
 function bindBrowserEvents() {
   // Close button
   $("#vecthare_browser_close").on("click", function (e) {
@@ -397,13 +426,9 @@ function bindBrowserEvents() {
     }
   });
 
-  // Tab switching
-  $(".vecthare-tab-btn").on("click", function (e) {
-    e.stopPropagation();
-    e.preventDefault();
-    const tab = $(this).data("tab");
-    switchTab(tab);
-  });
+  const modal = document.getElementById('vecthare_database_browser_modal');
+  bindTabs(modal.querySelector('.vecthare-browser-tabs'), tab => switchTab(tab.dataset.tab));
+  $(modal).on('click', '.vecthare-action-visualize', viewCollection);
 
   // Scope filters
   $(".vecthare-scope-filter").on("click", function (e) {
@@ -453,15 +478,6 @@ function bindBrowserEvents() {
     } catch (error) {
       console.error("VectHare: Failed to resync", error);
       toastr.error(`Failed to resync: ${error.message}`, "VectHare");
-    }
-  });
-
-  // Keyboard shortcuts
-  $(document).on("keydown.vecthare_browser", function (e) {
-    if (!browserState.isOpen) return;
-
-    if (e.key === "Escape") {
-      closeDatabaseBrowser();
     }
   });
 
@@ -575,10 +591,10 @@ function bindBrowserEvents() {
  * @param {string} tabName Tab identifier
  */
 function switchTab(tabName) {
-  $(".vecthare-tab-btn").removeClass("active");
+  $(".vecthare-browser-tabs .vecthare-tab-btn").removeClass("active");
   $(`.vecthare-tab-btn[data-tab="${tabName}"]`).addClass("active");
 
-  $(".vecthare-tab-content").removeClass("active");
+  $(".vecthare-browser-content .vecthare-tab-content").removeClass("active");
   $(`#vecthare_tab_${tabName}`).addClass("active");
 
   // Initialize tab-specific content
@@ -594,20 +610,17 @@ function switchTab(tabName) {
  * Refreshes collections from storage
  */
 export async function refreshCollections() {
+  const sequence = ++loadSequence;
   try {
-    browserState.collections = await loadAllCollections(browserState.settings);
-
-    // Clean up orphaned metadata entries (collections that no longer exist)
-    const actualIds = browserState.collections.map((c) => c.id);
-    const cleanupResult = cleanupOrphanedMeta(actualIds);
-    if (cleanupResult.removed > 0) {
-      logger.debug(
-        `VectHare: Cleaned up ${cleanupResult.removed} orphaned metadata entries`,
-      );
-    }
-
+    // Discovery can be partial while a provider is offline. Reading the
+    // browser must never remove locks, custom settings or migration data.
+    const collections = await loadAllCollections(browserState.settings);
+    if (sequence !== loadSequence) return;
+    browserState.collections = collections;
     renderCollections();
+    if ($('#vecthare_tab_bulk').hasClass('active')) renderBulkList();
   } catch (error) {
+    if (sequence !== loadSequence) return;
     console.error("VectHare: Failed to load collections", error);
     $("#vecthare_collections_list").html(`
             <div class="vecthare-error">
@@ -635,12 +648,12 @@ export function renderCollections() {
         // - otherwise: preserve legacy behavior (compare c.scope)
         if (scopeFilter !== 'all') {
             if (scopeFilter === 'global') {
-                const meta = getCollectionMeta(c.id);
+                const meta = getCollectionMeta(c.registryKey || c.id);
                 if (!meta || meta.alwaysActive !== true) return false;
             } else if (scopeFilter === 'chat') {
-                if (getCollectionLockCount(c.id) <= 0) return false;
+                if (getCollectionLockCount(c.registryKey || c.id) <= 0) return false;
             } else if (scopeFilter === 'character') {
-                if (getCollectionCharacterLockCount(c.id) <= 0) return false;
+                if (getCollectionCharacterLockCount(c.registryKey || c.id) <= 0) return false;
             } else {
                 if (c.scope !== scopeFilter) return false;
             }
@@ -734,7 +747,7 @@ function renderCollectionCard(collection) {
     : '<span class="vecthare-badge vecthare-badge-muted">Paused</span>';
 
   // Activation badge (shows triggers or conditions)
-  const activationSummary = getCollectionActivationSummary(collection.id);
+  const activationSummary = getCollectionActivationSummary(collection.registryKey || collection.id);
   // Backend badge - shows vector database (Standard, Qdrant)
   const backendDisplayName =
     {
@@ -743,35 +756,35 @@ function renderCollectionCard(collection) {
     }[collection.backend] || collection.backend;
 
   const backendBadge = collection.backend
-    ? `<span class="vecthare-badge vecthare-badge-backend" title="Vector backend">${backendDisplayName}</span>`
+    ? `<span class="vecthare-badge vecthare-badge-backend" title="Vector backend">${escapeHtml(backendDisplayName)}</span>`
     : "";
 
   // Source badge - shows embedding source (transformers, palm, openai, etc.)
   const sourceBadge =
     collection.source && collection.source !== "unknown"
-      ? `<span class="vecthare-badge vecthare-badge-source" title="Embedding source">${collection.source}</span>`
+      ? `<span class="vecthare-badge vecthare-badge-source" title="Embedding source">${escapeHtml(collection.source)}</span>`
       : "";
 
   // Model info - show current model and count if multiple
   const hasMultipleModels = collection.models && collection.models.length > 1;
   const currentModelName = collection.model || "(default)";
   const modelBadge = hasMultipleModels
-    ? `<span class="vecthare-badge vecthare-badge-model" title="Current model: ${currentModelName} (${collection.models.length} available)">📐 ${currentModelName}</span>`
+    ? `<span class="vecthare-badge vecthare-badge-model" title="Current model: ${escapeHtml(currentModelName)} (${collection.models.length} available)">📐 ${escapeHtml(currentModelName)}</span>`
     : "";
 
   // Temporal decay badge
-  const decaySummary = getCollectionDecaySummary(collection.id);
+  const decaySummary = getCollectionDecaySummary(collection.registryKey || collection.id);
   let decayBadge = "";
   if (decaySummary.enabled) {
     const decayIcon = decaySummary.isCustom ? "⏳" : "⏱️";
     const decayTitle = decaySummary.isCustom
       ? `Custom decay: ${decaySummary.description}`
       : `Default decay: ${decaySummary.description}`;
-    decayBadge = `<span class="vecthare-badge vecthare-badge-decay ${decaySummary.isCustom ? "vecthare-badge-decay-custom" : ""}" title="${decayTitle}">${decayIcon}</span>`;
+    decayBadge = `<span class="vecthare-badge vecthare-badge-decay ${decaySummary.isCustom ? "vecthare-badge-decay-custom" : ""}" title="${escapeHtml(decayTitle)}">${decayIcon}</span>`;
   }
 
   // Lock badge - shows if collection is locked and to how many chats
-  const lockCount = getCollectionLockCount(collection.id);
+  const lockCount = getCollectionLockCount(collection.registryKey || collection.id);
   let lockBadge = "";
   if (lockCount > 0) {
     const lockTitle = `Locked to ${lockCount} chat${lockCount !== 1 ? "s" : ""}`;
@@ -782,7 +795,7 @@ function renderCollectionCard(collection) {
   const uniqueKey = collection.registryKey || collection.id;
 
   return `
-        <div class="vecthare-collection-card" data-collection-key="${uniqueKey}" data-status="${collection.enabled ? "active" : "paused"}">
+        <div class="vecthare-collection-card" data-collection-key="${escapeHtml(uniqueKey)}" data-status="${collection.enabled ? "active" : "paused"}">
             <div class="vecthare-collection-header">
                 <span class="vecthare-collection-title">
                     ${typeIcon} ${escapeHtml(collection.name)}
@@ -799,24 +812,24 @@ function renderCollectionCard(collection) {
             </div>
 
             <div class="vecthare-collection-meta">
-                <span>${collection.chunkCount} chunks</span>
-                <span>ID: ${collection.id}</span>
+                <span>${escapeHtml(collection.chunkCount)} chunks</span>
+                <span>ID: ${escapeHtml(collection.id)}</span>
             </div>
 
             <div class="vecthare-collection-actions">
                 <button class="vecthare-btn-sm vecthare-action-toggle"
-                        data-collection-key="${uniqueKey}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
                         data-enabled="${collection.enabled}">
                     ${collection.enabled ? icons.pause(16) + " Pause" : icons.play(16) + " Enable"}
                 </button>
                 <button class="vecthare-btn-sm vecthare-action-rename"
-                        data-collection-key="${uniqueKey}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
                         data-current-name="${escapeHtml(collection.name)}"
                         title="Rename this collection">
                     ${icons.pencil(16)} Rename
                 </button>
                 <button class="vecthare-btn-sm vecthare-action-activation ${activationSummary.mode !== "auto" || decaySummary.isCustom ? "vecthare-has-settings" : ""}"
-                        data-collection-key="${uniqueKey}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
                         title="Configure activation, triggers, conditions, and temporal decay">
                     ${icons.settings(16)} Settings
                 </button>
@@ -824,27 +837,27 @@ function renderCollectionCard(collection) {
                   hasMultipleModels && !getCollectionMeta(collection.registryKey).embeddingConnection
                     ? `
                 <button class="vecthare-btn-sm vecthare-action-switch-model"
-                        data-collection-key="${uniqueKey}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
                         title="Switch embedding model (${collection.models.length} available)">
                     <i class="fa-solid fa-code-branch"></i> Model
                 </button>
                 `
                     : ""
                 }
-                <button class="vecthare-btn-sm vecthare-action-embedding" data-collection-key="${uniqueKey}">Embedding Provider / Migrate</button>
-                <button class="vecthare-btn-sm vecthare-action-duplicate" data-collection-key="${uniqueKey}"
+                <button class="vecthare-btn-sm vecthare-action-embedding" data-collection-key="${escapeHtml(uniqueKey)}">Embedding Provider / Migrate</button>
+                <button class="vecthare-btn-sm vecthare-action-duplicate" data-collection-key="${escapeHtml(uniqueKey)}"
                         title="Copy stored vectors and independent settings to another collection or storage backend">Duplicate collection</button>
                 <button class="vecthare-btn-sm vecthare-action-open-folder"
-                        data-collection-key="${uniqueKey}"
-                        data-backend="${collection.backend}"
-                        data-source="${collection.source || "transformers"}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
+                        data-backend="${escapeHtml(collection.backend)}"
+                        data-source="${escapeHtml(collection.source || "transformers")}"
                         title="Open in file explorer">
                     ${icons.folderOpen(16)} Open Folder
                 </button>
                 <button class="vecthare-btn-sm vecthare-action-visualize"
-                        data-collection-key="${uniqueKey}"
-                        data-backend="${collection.backend}"
-                        data-source="${collection.source || "transformers"}"
+                        data-collection-key="${escapeHtml(uniqueKey)}"
+                        data-backend="${escapeHtml(collection.backend)}"
+                        data-source="${escapeHtml(collection.source || "transformers")}"
                         title="View and edit chunks in this collection">
                     ${icons.eye(16)} View Chunks
                 </button>
@@ -855,27 +868,27 @@ function renderCollectionCard(collection) {
                     </button>
                     <div class="vecthare-export-options">
                         <button class="vecthare-btn-sm vecthare-btn-json vecthare-action-export"
-                                data-collection-key="${uniqueKey}"
-                                data-collection-id="${collection.id}"
-                                data-backend="${collection.backend}"
-                                data-source="${collection.source || "transformers"}"
-                                data-model="${collection.model || ""}"
+                                data-collection-key="${escapeHtml(uniqueKey)}"
+                                data-collection-id="${escapeHtml(collection.id)}"
+                                data-backend="${escapeHtml(collection.backend)}"
+                                data-source="${escapeHtml(collection.source || "transformers")}"
+                                data-model="${escapeHtml(collection.model || "")}"
                                 title="Export as JSON (includes vectors)">
                             ${icons.fileExport(16)} JSON
                         </button>
                         <button class="vecthare-btn-sm vecthare-btn-png vecthare-action-export-png"
-                                data-collection-key="${uniqueKey}"
-                                data-collection-id="${collection.id}"
-                                data-backend="${collection.backend}"
-                                data-source="${collection.source || "transformers"}"
-                                data-model="${collection.model || ""}"
+                                data-collection-key="${escapeHtml(uniqueKey)}"
+                                data-collection-id="${escapeHtml(collection.id)}"
+                                data-backend="${escapeHtml(collection.backend)}"
+                                data-source="${escapeHtml(collection.source || "transformers")}"
+                                data-model="${escapeHtml(collection.model || "")}"
                                 title="Export as PNG (shareable image)">
                             ${icons.image(16)} PNG
                         </button>
                     </div>
                 </div>
                 <button class="vecthare-btn-sm vecthare-btn-danger vecthare-action-delete"
-                        data-collection-key="${uniqueKey}">
+                        data-collection-key="${escapeHtml(uniqueKey)}">
                     ${icons.trash(16)} Delete
                 </button>
             </div>
@@ -977,7 +990,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const currentEnabled = $(this).data("enabled");
       const newEnabled = !currentEnabled;
 
@@ -1002,7 +1015,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collection = findCollectionByKey(collectionKey);
 
       if (!collection) return;
@@ -1057,7 +1070,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collection = findCollectionByKey(collectionKey);
 
       if (!collection) return;
@@ -1077,89 +1090,6 @@ function bindCollectionCardEvents() {
       } catch (error) {
         console.error("VectHare: Failed to open folder", error);
         toastr.error(`Failed to open folder: ${error.message}`, "VectHare");
-      }
-    });
-
-  // Visualize chunks
-  $(".vecthare-action-visualize")
-    .off("click")
-    .on("click", async function (e) {
-      logger.debug("test");
-      e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
-      const collection = findCollectionByKey(collectionKey);
-
-      if (!collection) return;
-
-      try {
-        toastr.info("Loading chunks...", "VectHare");
-
-        // Use the collection's actual backend, not the global setting
-        // This ensures we query Standard collections with Standard backend, etc.
-        if (!collection.backend) {
-          toastr.error(
-            "Collection has no backend defined - this is a bug",
-            "VectHare",
-          );
-          console.error("VectHare: Collection missing backend:", collection);
-          return;
-        }
-
-        const collectionSettings = {
-          ...browserState.settings,
-          vector_backend: collection.backend,
-          collection_locator: getCollectionMeta(collection.registryKey).storageLocator || { backend: collection.backend, source: collection.source, model: collection.model ?? "", collectionId: collection.id },
-        };
-
-        // Use unified plugin endpoint
-        const requestBody = {
-          backend: collection.backend || "vectra",
-          ...(collection.backend === "qdrant" ? qdrantTarget(collection.id, browserState.settings) : { collectionId: collection.id }),
-          source: collection.source || "transformers",
-          model: collection.model || "",
-          limit: 1000, // Get first 1000 chunks
-        };
-
-        logger.debug("VectHare DB Browser: Requesting chunks with:", requestBody);
-
-        const response = await pluginRequest('/chunks/list', { body: requestBody });
-
-        if (!response.ok) {
-          throw new Error(`Failed to list chunks: ${response.statusText}`);
-        }
-
-        const data = await response.json();
-        // Support all plugin response shapes: items (new), chunks/results (older/backends)
-        const results = data.items || data.chunks || data.results || [];
-
-        if (!results || results.length === 0) {
-          toastr.warning("No chunks found in this collection", "VectHare");
-          return;
-        }
-
-        // Format chunks for visualizer
-        const chunks = results.map((item, idx) => ({
-          hash: item.hash,
-          index: item.index ?? idx,
-          text: item.text || item.metadata?.text || "No text available",
-          score: 1.0,
-          similarity: 1.0,
-          messageAge: item.metadata?.messageAge,
-          decayApplied: false,
-          decayMultiplier: 1.0,
-          metadata: item.metadata, // Pass through all metadata including keywords
-        }));
-
-        // Pass collection-specific settings so visualizer uses correct backend for edits/deletes
-        // Include collection type so visualizer knows if this is a chat (for Scenes tab)
-        openVisualizer(
-          { chunks, collectionType: collection.type },
-          collection.id,
-          collectionSettings,
-        );
-      } catch (error) {
-        console.error("VectHare: Failed to load chunks", error);
-        toastr.error(`Failed to load chunks: ${error.message}`, "VectHare");
       }
     });
 
@@ -1194,7 +1124,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collectionId = $(this).data("collection-id");
       const backend = $(this).data("backend");
       const source = $(this).data("source");
@@ -1233,7 +1163,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collectionId = $(this).data("collection-id");
       const backend = $(this).data("backend");
       const source = $(this).data("source");
@@ -1288,7 +1218,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collection = findCollectionByKey(collectionKey);
       if (collection) {
         openActivationEditor(collection.id, collection.name);
@@ -1300,7 +1230,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collection = findCollectionByKey(collectionKey);
       if (collection) {
         openRenameDialog(collection.id, collection.name);
@@ -1309,13 +1239,13 @@ function bindCollectionCardEvents() {
 
   $(".vecthare-action-embedding").off("click").on("click", function (e) {
     e.stopPropagation();
-    const collection = findCollectionByKey($(this).data("collection-key"));
+    const collection = findCollectionByKey(this.dataset.collectionKey);
     if (collection) openEmbeddingMigrationDialog(collection, browserState.settings, refreshCollections);
   });
 
   $(".vecthare-action-duplicate").off("click").on("click", async function (e) {
     e.stopPropagation();
-    const collection = findCollectionByKey($(this).data("collection-key"));
+    const collection = findCollectionByKey(this.dataset.collectionKey);
     if (!collection) return;
     openCollectionDuplicateDialog(collection, browserState.settings, () => refreshCollections());
   });
@@ -1325,7 +1255,7 @@ function bindCollectionCardEvents() {
     .off("click")
     .on("click", async function (e) {
       e.stopPropagation();
-      const collectionKey = $(this).data("collection-key");
+      const collectionKey = this.dataset.collectionKey;
       const collection = findCollectionByKey(collectionKey);
 
       if (!collection || !collection.models || collection.models.length < 2) {

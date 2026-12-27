@@ -1,701 +1,212 @@
-/**
- * ============================================================================
- * VECTHARE MOBILE STYLES
- * ============================================================================
- * Full-screen mobile modal handling following CarrotKernel's approach
- * Using aggressive !important overrides with 100vw/100vh
- *
- * @author Coneja Chibi
- * @version 2.2.0-alpha
- * ============================================================================
- */
+/* Keep drawer sizing local to VectHare. Phone browser chrome can resize
+ * the viewport while a collection or the chunk editor is open. */
+.vecthare-load-more { width: 100%; }
+.vecthare-health-idle .vecthare-health-dot { background: var(--vh-quiet); box-shadow: none; animation: none; }
+#vecthare_settings .checkbox_label { padding: .55em .3em; margin: 0; }
+#vecthare_settings .checkbox_label + .vecthare_hint { margin-top: .45em; }
+#vecthare_settings .vecthare-health-indicator { flex-shrink: 0; }
+.vecthare-collection-card { flex-shrink: 0; overflow-wrap: anywhere; }
+.vecthare-collection-actions .vecthare-btn-sm { white-space: normal; }
+.vecthare-collection-badges { max-width: 100%; }
+.vecthare-collection-badges .vecthare-badge { white-space: normal; min-width: 0; }
+.vecthare-tab-content[hidden] { display: none !important; }
+.vecthare-chunk-item { flex-shrink: 0; }
+.vecthare-return { display: none; }
+#vecthare_visualizer_modal :is(.vecthare-context-xmltag-row, .vecthare-context-injection-row) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5em;
+    margin-block: .55em;
+}
+#vecthare_visualizer_modal :is(.vecthare-chunk-xmltag-input, .vecthare-chunk-position-select) {
+    flex: 1 1 10em;
+    min-width: 0;
+    color: inherit;
+    background: var(--black30a, #0004);
+    border: 1px solid var(--SmartThemeBorderColor, #7776);
+    border-radius: .4em;
+    padding: .45em;
+    text-shadow: none;
+}
+#vecthare_visualizer_modal .vecthare-context-hint { font-size: .88em; opacity: .82; }
+#vecthare_visualizer_modal .vecthare-chunk-item-badge { font-size: .75rem; }
+#vecthare_visualizer_modal .vecthare-chunk-item:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
 
-/* ============================================================================
- * MOBILE: Full screen modals (following CarrotKernel pattern)
- * ============================================================================ */
-
-/* Mobile first - all modals go full screen */
-@media (max-width: 768px) {
-    /* BASE MODAL OVERLAY */
-    .vecthare-modal {
-        padding: 0 !important;
-        margin: 0 !important;
-    }
-
-    /* BASE MODAL CONTENT - NUCLEAR OPTION */
-    .vecthare-modal-content,
-    div.vecthare-modal-content,
-    .vecthare-modal .vecthare-modal-content {
+@media (max-width: 768px), (max-width: 950px) and (max-height: 500px) {
+    :is(.vecthare-modal,.vecthare-visualizer-modal) { padding: 0 !important; }
+    :is(.vecthare-modal,.vecthare-visualizer-modal) :is(
+        .vecthare-modal-content,.vecthare-database-browser-content,
+        .vecthare-content-vectorizer,.vecthare-visualizer-container,
+        .vecthare-diagnostics-content,.vecthare-activation-editor,
+        .vecthare-model-switcher-content,.vecthare-rename-dialog
+    ) {
         position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-        animation: none !important;
-    }
-
-    /* DATABASE BROWSER - NUCLEAR FULL SCREEN */
-    .vecthare-database-browser-content,
-    div.vecthare-database-browser-content,
-    .vecthare-modal .vecthare-database-browser-content,
-    .vecthare-modal-content.vecthare-database-browser-content,
-    .vecthare-database-browser-content.popup,
-    .vecthare-modal-content.vecthare-database-browser-content.popup,
-    #vecthare_database_browser_modal .vecthare-database-browser-content {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-        display: flex !important;
-        flex-direction: column !important;
-        overflow: hidden !important;
-    }
-
-    /* CONTENT VECTORIZER - NUCLEAR FULL SCREEN */
-    .vecthare-content-vectorizer,
-    div.vecthare-content-vectorizer,
-    .vecthare-modal .vecthare-content-vectorizer,
-    .vecthare-modal-content.vecthare-content-vectorizer {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-        display: flex !important;
-        flex-direction: column !important;
-    }
-
-    /* CHUNK VISUALIZER - NUCLEAR FULL SCREEN */
-    .vecthare-visualizer-container,
-    div.vecthare-visualizer-container,
-    #vecthare_visualizer_modal .vecthare-visualizer-container {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-        display: flex !important;
-        flex-direction: column !important;
-    }
-
-    /* DIAGNOSTICS - NUCLEAR FULL SCREEN */
-    .vecthare-diagnostics-content,
-    div.vecthare-diagnostics-content,
-    .vecthare-modal .vecthare-diagnostics-content {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-    }
-
-    /* ACTIVATION EDITOR - NUCLEAR FULL SCREEN */
-    .vecthare-activation-editor,
-    div.vecthare-activation-editor,
-    .vecthare-modal .vecthare-activation-editor {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        min-width: 100vw !important;
-        min-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-    }
-
-    /* MODEL SWITCHER - NUCLEAR FULL SCREEN */
-    .vecthare-model-switcher-content,
-    div.vecthare-model-switcher-content {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-    }
-
-    /* RENAME DIALOG - NUCLEAR FULL SCREEN */
-    .vecthare-rename-dialog,
-    div.vecthare-rename-dialog {
-        position: fixed !important;
-        top: 0 !important;
-        left: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        width: 100vw !important;
-        max-width: 100vw !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
-        margin: 0 !important;
-        border-radius: 0 !important;
-        border: none !important;
-        transform: none !important;
-    }
-
-    /* ========================================================================
-     * MODAL HEADER - Always visible and touchable
-     * ======================================================================== */
-
-    .vecthare-modal-header,
-    .vecthare-visualizer-header,
-    .vecthare-cv-header {
-        position: sticky !important;
-        top: 0 !important;
-        z-index: 100 !important;
-        padding: 12px 16px !important;
-        border-radius: 0 !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-modal-header h3,
-    .vecthare-visualizer-title {
-        font-size: 0.66em !important;
-        max-width: 60%;
-    }
-
-    /* Close buttons - LARGE touch targets */
-    .vecthare-modal-close,
-    .vecthare-visualizer-close,
-    #vecthare_visualizer_close {
-        width: 48px !important;
-        height: 48px !important;
-        min-width: 48px !important;
-        min-height: 48px !important;
-        font-size: 1.5em !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        touch-action: manipulation !important;
-    }
-
-    /* ========================================================================
-     * MODAL BODY - Scrollable content area
-     * ======================================================================== */
-
-    .vecthare-modal-body,
-    .vecthare-cv-body {
-        flex: 1 !important;
-        overflow-y: auto !important;
-        -webkit-overflow-scrolling: touch !important;
-        padding: 12px !important;
-        min-height: 0 !important;
-    }
-
-    /* ========================================================================
-     * DATABASE BROWSER INTERNALS
-     * ======================================================================== */
-
-    .vecthare-browser-tabs {
-        padding: 8px 12px 0 12px !important;
-        overflow-x: auto !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-tab-btn::before {
-        display: none !important;
-    }
-
-    .vecthare-tab-btn {
-        padding: 10px 14px !important;
-        min-height: 44px !important;
-        font-size: 0.85em !important;
-        white-space: nowrap !important;
-    }
-
-    .vecthare-browser-content {
-        flex: 1 !important;
-        overflow: hidden !important;
-        display: flex !important;
-        flex-direction: column !important;
-        min-height: 0 !important;
-    }
-
-    .vecthare-tab-content {
-        flex: 1 !important;
-        overflow-x: hidden !important;
-        overflow-y: scroll !important;
-        display: none !important;
-        flex-direction: column !important;
-        min-height: 0 !important;
-    }
-
-    .vecthare-tab-content.active {
-        display: flex !important;
-    }
-
-    .vecthare-scope-filters {
-        /*display: grid !important;
-        grid-template-columns: 1fr 1fr !important;*/
-        gap: 8px !important;
-        padding: 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-scope-filter {
-        padding: 10px !important;
-        min-height: 44px !important;
-        font-size: 0.85em !important;
-    }
-
-    .vecthare-type-filters {
-        padding: 8px 12px !important;
-        flex-shrink: 0 !important;
-        overflow-x: scroll !important;
-        flex-wrap: nowrap !important;
-    }
-
-    .vecthare-type-filters label {
-        gap: 4px !important;
-    }
-
-    .vecthare-search-results {
-        overflow-y: scroll !important;
-        min-height: max-content !important;
-    }
-
-    .vecthare-search-box {
-        padding: 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-search-box input {
-        min-height: 44px !important;
-    }
-
-    .vecthare-search-collection {
-        min-height: auto;
-        display: flex;
-        flex-direction: column;
-    }
-
-    .vecthare-collections-list {
-        flex: 1 !important;
-        overflow-y: auto !important;
-        -webkit-overflow-scrolling: touch !important;
-        padding: 0 12px 12px 12px !important;
-        min-height: 0 !important;
-    }
-
-    .vecthare-collection-card {
-        padding: 12px !important;
-        margin-bottom: 10px !important;
-        overflow-x: hidden;
-        min-height: max-content;
-    }
-
-    .vecthare-collection-header {
-        flex-direction: column !important;
-        gap: 8px !important;
-    }
-
-    .vecthare-collection-actions {
-        flex-direction: column !important;
-        gap: 8px !important;
-    }
-
-    .vecthare-collection-title,
-    .vecthare-collection-meta {
-        font-size: 0.6em !important;
-        gap: 10px !important;
-    }
-
-    .vecthare-collection-meta::before {
-        display: none !important;
-    }
-
-    .vecthare-btn-sm {
-        width: 100% !important;
-        min-height: 44px !important;
-        justify-content: center !important;
-    }
-
-    .vecthare-browser-stats {
-        padding: 10px 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    /* ========================================================================
-     * CHUNK VISUALIZER INTERNALS
-     * ======================================================================== */
-
-    .vecthare-visualizer-body {
-        flex: 1 !important;
-        display: flex !important;
-        flex-direction: column !important;
-        overflow: hidden !important;
-        min-height: 0 !important;
-    }
-
-    /* Chunk list - collapsible top section */
-    .vecthare-chunk-list-panel {
+        inset: 0 !important;
+        box-sizing: border-box;
         width: 100% !important;
         max-width: 100% !important;
-        min-width: 100% !important;
-        max-height: 35vh !important;
-        border-right: none !important;
-        border-bottom: 1px solid var(--SmartThemeBorderColor) !important;
-        flex-shrink: 0 !important;
-        overflow: hidden !important;
-        display: flex !important;
-        flex-direction: column !important;
-    }
-
-    .vecthare-list-toolbar {
-        padding: 8px !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-list-toolbar .vecthare-list-search {
-        min-height: 32px !important;
-        font-size: 0.88em !important;
-        padding: 4px 10px;
-    }
-
-    .vecthare-list-controls {
-        flex-wrap: wrap !important;
-        gap: 6px !important;
-    }
-
-    .vecthare-list-controls select {
-        min-height: 36px !important;
-        font-size: 0.85em !important;
-    }
-
-    .vecthare-chunk-list {
-        flex-grow: 3 !important;
-        flex-basis: 100px !important;
-        flex-shrink: 0 !important;
-        overflow-y: auto !important;
-        -webkit-overflow-scrolling: touch !important;
-        padding: 8px !important;
+        height: 100vh !important;
+        height: 100dvh !important;
+        max-height: none !important;
+        min-width: 0 !important;
         min-height: 0 !important;
+        margin: 0 !important;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+        border: none !important;
+        border-radius: 0 !important;
+        transform: none !important;
+        animation: none !important;
+        overscroll-behavior: contain;
+        overflow-wrap: anywhere;
+    }
+    :is(.vecthare-modal,.vecthare-visualizer-modal) :is(.vecthare-modal-header,.vecthare-visualizer-header,.vecthare-cv-header) {
+        padding: .5em .75em;
+        flex-shrink: 0;
+        gap: .45em;
+    }
+    :is(.vecthare-modal,.vecthare-visualizer-modal) :is(.vecthare-modal-header h3,.vecthare-visualizer-title) {
+        font-size: 1em;
+        min-width: 0;
+        margin: 0;
+    }
+    :is(#vecthare_settings,.vecthare-modal,.vecthare-visualizer-modal) :is(button, input:not([type=range],[type=checkbox],[type=radio]),select,textarea) {
+        min-height: 44px;
+        min-width: 0;
+        max-width: 100%;
+        touch-action: manipulation;
+    }
+    :is(#vecthare_settings,.vecthare-modal,.vecthare-visualizer-modal) :is(input:not([type=range]),select,textarea) {
+        font-size: max(16px,1em);
+    }
+    :is(.vecthare-modal,.vecthare-visualizer-modal) :is(.vecthare-modal-close,.vecthare-visualizer-close,#vecthare_browser_close) {
+        min-width: 44px;
+        flex-shrink: 0;
+    }
+    :is(.vecthare-modal-body,.vecthare-cv-body,.vecthare-detail-content) {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: .8em;
+        overscroll-behavior: contain;
+    }
+    /* Give each browser tab one scroll surface. Nested flex lists otherwise
+       shrink collection cards until the controls disappear. */
+    #vecthare_database_browser_modal .vecthare-tab-content.active {
+        display: block;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+    #vecthare_database_browser_modal :is(.vecthare-collections-list,.vecthare-search-panel,.vecthare-bulk-panel,.vecthare-search-results,.vecthare-bulk-list) {
+        overflow: visible;
+        display: block;
+        height: auto;
+        max-height: none;
+        padding: .5em .65em;
+    }
+    .vecthare-browser-tabs, .vecthare-visualizer-tabs {
+        gap: 0;
+        padding: 0 .45em;
+        overflow-x: auto;
+        flex-shrink: 0;
+    }
+    .vecthare-browser-tabs .vecthare-tab-btn, .vecthare-visualizer-tabs .vecthare-visualizer-tab {
+        flex: 1 0 auto;
+        padding: .6em .4em;
+        font-size: .9em;
+    }
+    .vecthare-tab-btn::before { display: none; }
+    .vecthare-scope-filters { padding: .5em .65em; gap: .35em; flex-wrap: wrap; }
+    .vecthare-scope-filter { padding: .35em; font-size: .88em; }
+    .vecthare-type-filters { flex-wrap: wrap; gap: .35em; padding: 0 .65em .5em; }
+    .vecthare-type-filters label { flex: 1 0 auto; min-height: 38px; padding: .4em .6em; gap: .25em; }
+    .vecthare-type-filters label .vecthare-icon { display: none; }
+    .vecthare-search-box { padding: .25em .65em; }
+    .vecthare-collection-card { padding: .85em; margin-bottom: .7em; border-radius: .75em; }
+    .vecthare-collection-header { flex-direction: column; gap: .5em; margin-bottom: .5em; }
+    .vecthare-collection-title { font-size: 1.05em; }
+    .vecthare-collection-badges { gap: .3em; order: 0; }
+    .vecthare-collection-badges .vecthare-badge { padding: .2em .45em; letter-spacing: normal; font-size: .75em; }
+    .vecthare-collection-meta { display: block; margin: 0 0 .8em; padding: 0; }
+    .vecthare-collection-meta span { display: block; }
+    .vecthare-collection-meta span::before { display: none; }
+    .vecthare-collection-actions, .vecthare-bulk-panel .vecthare-bulk-actions {
+        display: grid;
+        grid-template-columns: repeat(2,minmax(0,1fr));
+        gap: .4em;
+    }
+    .vecthare-collection-actions .vecthare-btn-sm, .vecthare-bulk-panel .vecthare-btn-sm {
+        width: 100%;
+        white-space: normal;
+        padding: .45em;
+        font-size: .85em;
+    }
+    .vecthare-btn-sm.vecthare-action-visualize { order: -1; }
+    .vecthare-browser-stats, .vecthare-search-options, .vecthare-bulk-header {
+        flex-wrap: wrap;
+        padding: .6em;
+        gap: .45em;
+    }
+    .vecthare-search-input-row { gap: .4em; }
+    .vecthare-search-option { flex-wrap: wrap; }
+    .vecthare-search-result, .vecthare-search-collection-header { padding: .6em; gap: .4em; }
+    .vecthare-keyword-filter-input-row .vecthare-btn-sm,
+    .vecthare-keyword-filter-header .vecthare-btn-sm { flex: 0 0 auto; min-width: 44px; }
+    .vecthare-keyword-filter-section { margin-block: .6em; }
+    .vecthare-search-debug-body .vecthare-debug-card { padding: .65em; }
+    .vecthare-search-debug-content .vecthare-debug-stage-tabs { overflow-x: auto; }
+    .vecthare-search-debug-content .vecthare-debug-stage-tab { flex-shrink: 0; }
+    .vecthare-search-debug-content .vecthare-debug-pipeline { flex-wrap: wrap; }
+    .vecthare-debug-history-tabs { overflow-x: auto; flex-shrink: 0; }
+    .vecthare-visualizer-title span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .vecthare-visualizer-header-actions { flex-shrink: 0; }
+    .vecthare-list-toolbar { padding: .45em; }
+    .vecthare-list-controls { gap: .45em; }
+    .vecthare-chunk-list-panel { min-height: 0; }
+    .vecthare-chunk-list-panel .vecthare-bulk-actions { flex-shrink: 0; flex-wrap: wrap; }
+    .vecthare-chunk-list-panel .vecthare-bulk-buttons { flex-wrap: wrap; }
+    .vecthare-chunk-detail-panel .vecthare-detail-header { padding: .5em; flex-wrap: wrap; }
+    .vecthare-cv-footer { flex-wrap: wrap; gap: .4em; padding: .75em; }
+    .vecthare-cv-scope-options { grid-template-columns: 1fr; }
+    .vecthare-cv-footer button { flex: 1 1 auto; }
+}
+
+@media (max-width: 650px) {
+    /* On narrow screens use one full-height pane at a time. */
+    #vecthare_visualizer_modal .vecthare-chunk-list-panel {
+        width: 100%;
+        min-width: 0;
+        max-width: none;
+        max-height: none;
+        flex: 1;
+        border: 0;
+    }
+    #vecthare_visualizer_modal .vecthare-chunk-detail-panel { display: none; }
+    #vecthare_visualizer_modal .vecthare-reading .vecthare-chunk-list-panel { display: none; }
+    #vecthare_visualizer_modal .vecthare-reading .vecthare-chunk-detail-panel {
         display: flex;
-        flex-direction: column;
+        min-width: 0;
+        overflow-y: auto;
     }
-    .vecthare-chunk-list .vecthare-load-more {
-        padding: 6px;
-        font-size: 0.6em;
-    }
-
-    .vecthare-chunk-item {
-        padding: 10px !important;
-        min-height: 44px !important;
-    }
-
-    /* Detail panel - takes remaining space */
-    .vecthare-chunk-detail-panel {
-        flex: 1 !important;
-        min-height: 0 !important;
-        overflow: hidden !important;
-        display: flex !important;
-        flex-direction: column !important;
-    }
-
-    .vecthare-detail-header {
-        padding: 4px 10px !important;
-        flex-shrink: 0 !important;
-        max-height: 48px;
-    }
-    .vecthare-detail-header
-        .vecthare-detail-name-section
-        .vecthare-chunk-name-input {
-        padding: 8px 10px;
-        font-size: 0.88em;
-        max-height: 32px !important;
-    }
-
-    .vecthare-detail-content {
-        flex: 1 !important;
-        overflow-y: auto !important;
-        -webkit-overflow-scrolling: touch !important;
-        padding: 12px !important;
-        min-height: 0 !important;
-    }
-
-    .vecthare-bulk-actions {
-        padding: 8px 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-list-status {
-        padding: 6px 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    /* Visualizer tabs (for chat collections) */
-    .vecthare-visualizer-tabs {
-        padding: 0 12px !important;
-        flex-shrink: 0 !important;
-    }
-
-    .vecthare-visualizer-tab {
-        padding: 10px 16px !important;
-        min-height: 44px !important;
-    }
-
-    .vecthare-visualizer-body.vecthare-scenes-tab {
-        display: none !important;
-    }
-    .vecthare-visualizer-body.vecthare-scenes-tab.active {
-        display: block !important;
-    }
-
-    .vecthare-visualizer-body.vecthare-groups-tab {
-        display: none !important;
-    }
-    .vecthare-visualizer-body.vecthare-groups-tab.active {
-        display: block !important;
-    }
-
-    /* ========================================================================
-     * CONTENT VECTORIZER INTERNALS
-     * ======================================================================== */
-
-    .vecthare-cv-body {
-        flex: 1 !important;
-        overflow-y: auto !important;
-        -webkit-overflow-scrolling: touch !important;
-        padding: 12px !important;
-        min-height: 0 !important;
-    }
-
-    .vecthare-cv-type-dropdown {
-        min-height: 44px !important;
-    }
-
-    .vecthare-cv-scope-options {
-        grid-template-columns: 1fr !important;
-    }
-
-    .vecthare-cv-scope-card {
-        min-height: 44px !important;
-    }
-
-    .vecthare-cv-footer {
-        position: sticky !important;
-        bottom: 0 !important;
-        padding: 12px !important;
-        flex-shrink: 0 !important;
-        gap: 8px !important;
-        flex-wrap: wrap !important;
-    }
-
-    .vecthare-cv-footer button {
-        flex: 1 1 auto !important;
-        min-height: 44px !important;
-        min-width: 100px !important;
-    }
-
-    /* ========================================================================
-     * TOUCH OPTIMIZATIONS
-     * ======================================================================== */
-
-    /* All buttons need good touch targets */
-    .vecthare-btn,
-    .vecthare-btn-primary,
-    .vecthare-btn-secondary,
-    .vecthare-btn-danger,
-    button[class*="vecthare"] {
-        min-height: 44px !important;
-        touch-action: manipulation !important;
-    }
-
-    /* Form inputs */
-    input[type="text"],
-    input[type="number"],
-    input[type="search"],
-    select,
-    textarea {
-        min-height: 44px !important;
-    }
-
-    /* Checkboxes and radios */
-    input[type="checkbox"],
-    input[type="radio"] {
-        width: 22px !important;
-        height: 22px !important;
+    #vecthare_visualizer_modal .vecthare-reading .vecthare-return {
+        display: block;
+        align-self: flex-start;
+        background: none;
+        border: 0;
+        color: inherit;
+        font-weight: 600;
+        padding-inline: 1em;
     }
 }
-
-/* ============================================================================
- * VERY SMALL SCREENS: < 480px
- * ============================================================================ */
-
-@media (max-width: 480px) {
-    /* Even more aggressive stacking */
-    .vecthare-scope-filters {
-        grid-template-columns: 1fr !important;
-    }
-
-    .vecthare-cv-footer {
-        flex-direction: column !important;
-    }
-
-    .vecthare-cv-footer button {
-        width: 100% !important;
-    }
-
-    /* Smaller chunk list area */
-    .vecthare-chunk-list-panel {
-        max-height: 40vh !important;
-    }
-
-    /* Compact headers */
-    .vecthare-modal-header,
-    .vecthare-visualizer-header {
-        padding: 10px 12px !important;
-    }
-
-    .vecthare-visualizer-header .vecthare-visualizer-title:nth-child(1) {
-        font-size: 0.66em !important;
-        width: 80%;
-        word-wrap: break-word;
-    }
-
-/* ============================================================================
- * LANDSCAPE MOBILE
- * ============================================================================ */
-
-@media (max-width: 900px) and (orientation: landscape) and (max-height: 500px) {
-    /* Side-by-side for visualizer in landscape */
-    .vecthare-visualizer-body {
-        flex-direction: row !important;
-    }
-
-    .vecthare-chunk-list-panel {
-        width: 40% !important;
-        max-width: 300px !important;
-        min-width: 200px !important;
-        max-height: none !important;
-        border-right: 1px solid var(--SmartThemeBorderColor) !important;
-        border-bottom: none !important;
-    }
-
-    .vecthare-chunk-detail-panel {
-        flex: 1 !important;
-    }
+@media (max-width: 370px) {
+    .vecthare-browser-tabs .vecthare-icon, .vecthare-search-debug-content .vecthare-modal-header i { display: none; }
+    .vecthare-overview .vecthare-overview-row { flex-wrap: wrap; }
 }
-
-/* ============================================================================
- * DESKTOP RESTORE (> 768px)
- * ============================================================================ */
-
-@media (min-width: 769px) {
-    /* Database Browser - restore desktop sizing */
-    .vecthare-database-browser-content {
-        max-width: 1200px !important;
-        width: 95% !important;
-        max-height: 90vh !important;
-        height: auto !important;
-        min-height: auto !important;
-        min-width: auto !important;
-        border-radius: 16px !important;
-        border: 1px solid
-            color-mix(
-                in srgb,
-                var(--vecthare-primary) 20%,
-                var(--SmartThemeBorderColor)
-            ) !important;
-    }
-
-    /* Content Vectorizer - restore desktop sizing */
-    .vecthare-content-vectorizer {
-        max-width: 900px !important;
-        width: 95% !important;
-        max-height: 90vh !important;
-        height: auto !important;
-        min-height: auto !important;
-        min-width: auto !important;
-        border-radius: 16px !important;
-    }
-
-    /* Visualizer - restore desktop sizing */
-    .vecthare-visualizer-container {
-        max-width: 1400px !important;
-        width: 95% !important;
-        max-height: 90vh !important;
-        height: auto !important;
-        min-height: auto !important;
-        min-width: auto !important;
-        border-radius: 16px !important;
-    }
-
-    /* Side-by-side in visualizer on desktop */
-    .vecthare-visualizer-body {
-        flex-direction: row !important;
-    }
-
-    .vecthare-chunk-list-panel {
-        width: 350px !important;
-        max-width: 350px !important;
-        min-width: 280px !important;
-        max-height: none !important;
-        border-right: 1px solid var(--SmartThemeBorderColor) !important;
-        border-bottom: none !important;
+@media (prefers-reduced-motion: reduce) {
+    :is(#vecthare_settings,.vecthare-modal,.vecthare-visualizer-modal) :is(button,input,.vecthare-collection-card,.vecthare-action-btn i),
+    .vecthare-collection-title::before {
+        transition: none !important;
+        animation: none !important;
+        transform: none !important;
     }
 }
