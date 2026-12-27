@@ -20,7 +20,7 @@
  * - Filters for isolation: {type: "chat", sourceId: "chat_001"}
  *
  * @author VectHare
- * @version 3.0.0
+ * @version 3.3.0
  * ============================================================================
  */
 
@@ -31,6 +31,16 @@
 import { createHash } from 'node:crypto';
 
 export const SHARED_COLLECTION = 'vecthare_multitenancy';
+const DEFAULT_CONFIG = { host: '127.0.0.1', port: 6333, url: null, apiKey: null };
+const REGISTRY_PREFIX = /^(?:qdrant:)?(?:transformers|openai|cohere|ollama|llamacpp|vllm|koboldcpp|webllm|bananabread|openrouter|electronhub|mistral|nomicai|palm|vertexai|togetherai|extras):/;
+
+// A collection ID occupies exactly one REST path segment. In particular,
+// URL parsing must not turn a non-shared name into the shared collection.
+export function isValidQdrantName(value) {
+    if (typeof value !== 'string') return false;
+    const name = value.replace(REGISTRY_PREFIX, '');
+    return !!name.trim() && name !== '.' && name !== '..' && !/[\\/%?#\p{Cc}]/u.test(name);
+}
 
 // Early VectHare clients stored the logical ID only in content_type.
 // Use that field for both old and new shared points, even on deletes.
@@ -45,6 +55,41 @@ function tenantConditions(collectionName, filters) {
     return must;
 }
 
+function queryConditions(collectionName, filters) {
+    const must = tenantConditions(collectionName, filters);
+    if (filters.minImportance !== undefined) {
+        must.push({
+            key: 'importance',
+            range: { gte: filters.minImportance }
+        });
+    }
+    if (filters.timestampAfter !== undefined) {
+        must.push({
+            key: 'timestamp',
+            range: { gte: filters.timestampAfter }
+        });
+    }
+    if (filters.characterName) {
+        must.push({
+            key: 'characterName',
+            match: { value: filters.characterName }
+        });
+    }
+    if (filters.chatId) {
+        must.push({
+            key: 'chatId',
+            match: { value: filters.chatId }
+        });
+    }
+    if (filters.chunkGroup) {
+        must.push({
+            key: 'chunkGroup.name',
+            match: { value: filters.chunkGroup }
+        });
+    }
+    return must;
+}
+
 function normalizeHash(hash) {
     return typeof hash === 'string' && /^-?\d+$/.test(hash) && Number.isSafeInteger(Number(hash)) ? Number(hash) : hash;
 }
@@ -53,21 +98,18 @@ export class QdrantBackend {
     constructor() {
         this.baseUrl = null;
         this.apiKey = null;
-        this.config = {
-            host: '127.0.0.1',
-            port: 6333,
-            url: null,
-            apiKey: null,
-        };
+        this.pendingCollections = new Map();
+        this.config = { ...DEFAULT_CONFIG };
     }
 
     isSharedCollection(name) {
-        return typeof name === 'string' && this._parseCollectionName(name) === SHARED_COLLECTION;
+        return typeof name === 'string' && name.replace(REGISTRY_PREFIX, '') === SHARED_COLLECTION;
     }
 
     /** Strip registry prefixes without truncating IDs such as vh:chat:abc. */
     _parseCollectionName(collectionName) {
-        return collectionName?.replace(/^(?:qdrant:)?(?:transformers|openai|cohere|ollama|llamacpp|vllm|koboldcpp|webllm|bananabread|openrouter|electronhub|mistral|nomicai|palm|vertexai|togetherai|extras):/, '');
+        if (!isValidQdrantName(collectionName)) throw new Error('Invalid Qdrant collection name.');
+        return collectionName.replace(REGISTRY_PREFIX, '');
     }
 
     /**
@@ -147,7 +189,7 @@ export class QdrantBackend {
                         continue;
                     }
 
-                    throw new Error(`Qdrant ${method} ${endpoint} failed: ${response.status} ${errorMessage}`);
+                    throw Object.assign(new Error('Qdrant ' + method + ' ' + endpoint + ' failed: ' + response.status + ' ' + errorMessage), { status: response.status });
                 }
 
                 // Some endpoints return empty response
@@ -186,8 +228,8 @@ export class QdrantBackend {
      * @param {object} config - Configuration { host, port, url, apiKey }
      */
     async initialize(config = {}) {
-        // Merge config
-        this.config = { ...this.config, ...config };
+        // Switching to a local host must also drop any previous cloud key.
+        this.config = { ...DEFAULT_CONFIG, ...config };
         this.apiKey = this.config.apiKey || null;
 
         // Build base URL
@@ -199,24 +241,9 @@ export class QdrantBackend {
             this.baseUrl = `http://${this.config.host}:${this.config.port}`;
         }
 
-        console.log('[Qdrant] Initializing with URL:', this.baseUrl);
-        console.log('[Qdrant] API Key:', this.apiKey ? '(set)' : '(not set)');
-
-        // Test connection
-        try {
-            await this._request('GET', '/collections');
-            console.log('[Qdrant] Connection successful');
-        } catch (error) {
-            console.error('[Qdrant] Connection failed:', error.message);
-            throw error;
-        }
-
-        // Ensure indexes exist on any existing vecthare_main collection
-        await this.ensurePayloadIndexes('vecthare_main');
-        const collections = await this.getCollections();
-        for (const collectionName of collections || []) {
-            await this.ensurePayloadIndexes(collectionName);
-        }
+        // Test connectivity without touching unrelated collections or rebuilding
+        // every payload index on each browser connection.
+        await this._request('GET', '/collections', null, 0);
     }
 
     /**
@@ -226,7 +253,7 @@ export class QdrantBackend {
     async healthCheck() {
         try {
             if (!this.baseUrl) return false;
-            await this._request('GET', '/collections');
+            await this._request('GET', '/collections', null, 0);
             return true;
         } catch (error) {
             console.error('[Qdrant] Health check failed:', error.message);
@@ -240,28 +267,36 @@ export class QdrantBackend {
      * @param {number} vectorSize - Vector dimension (e.g., 768)
      */
     async ensureCollection(collectionName, vectorSize = 768) {
-        try {
-            // Check if collection exists
-            const collections = await this._request('GET', '/collections');
-            collectionName = this._parseCollectionName(collectionName);
-            const exists = collections.result?.collections?.some(c => c.name === collectionName);
-            if (!exists) {
-                // Create collection
-                await this._request('PUT', `/collections/${collectionName}`, {
-                    vectors: {
-                        size: vectorSize,
-                        distance: 'Cosine',
-                    },
-                });
-                console.log(`[Qdrant] Created collection: ${collectionName} (dim=${vectorSize})`);
-
-                // Create payload indexes for filterable fields
-                await this.createPayloadIndexes(collectionName);
-            }
-        } catch (error) {
-            console.error(`[Qdrant] Failed to ensure collection ${collectionName}:`, error.message);
-            throw error;
+        collectionName = this._parseCollectionName(collectionName);
+        // Concurrent inserts into a new collection share one creation attempt.
+        let pending = this.pendingCollections.get(collectionName);
+        if (!pending) {
+            pending = this._ensureCollection(collectionName, vectorSize).finally(() => this.pendingCollections.delete(collectionName));
+            this.pendingCollections.set(collectionName, pending);
         }
+        const dimension = await pending;
+        if (dimension && dimension !== vectorSize) {
+            throw new Error('Qdrant vector dimension mismatch, expected dim: ' + dimension + ', got ' + vectorSize);
+        }
+    }
+
+    async _ensureCollection(name, size) {
+        const endpoint = '/collections/' + name;
+        try {
+            const info = await this._request('GET', endpoint);
+            return info.result?.config?.params?.vectors?.size;
+        } catch (error) {
+            if (error.status !== 404) throw error;
+        }
+        try {
+            await this._request('PUT', endpoint, { vectors: { size, distance: 'Cosine' } });
+        } catch (error) {
+            if (error.status !== 409) throw error;
+            const info = await this._request('GET', endpoint);
+            return info.result?.config?.params?.vectors?.size;
+        }
+        await this.createPayloadIndexes(name);
+        return size;
     }
 
     /**
@@ -269,7 +304,7 @@ export class QdrantBackend {
      * @param {string} collectionName - Collection name
      */
     async createPayloadIndexes(collectionName) {
-        collectionName = this._parseCollectionName(collectionName);
+        // Both callers have already resolved the physical Qdrant name.
         // Fields that need indexes for filtering
         // Tenant fields use { type: 'keyword', is_tenant: true } for optimized multitenancy
         // Regular fields use simple type string
@@ -315,6 +350,7 @@ export class QdrantBackend {
      */
     async ensurePayloadIndexes(collectionName) {
         try {
+            collectionName = this._parseCollectionName(collectionName);
             const collections = await this._request('GET', '/collections');
             const exists = collections.result?.collections?.some(c => c.name === collectionName);
             if (exists) {
@@ -337,9 +373,7 @@ export class QdrantBackend {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
         if (items.length === 0) return;
 
-        collectionName = this._parseCollectionName(collectionName);
-        const mainCollection = collectionName;
-
+        const mainCollection = this._parseCollectionName(collectionName);
         if (mainCollection === SHARED_COLLECTION && !tenantMetadata.sourceId) {
             throw new Error('Shared Qdrant inserts require a sourceId');
         }
@@ -363,24 +397,7 @@ export class QdrantBackend {
             throw new Error(`[Qdrant] Vector dimension mismatch. Expected ${expectedDimension}, but found: ${examples}${mismatchedItems.length > 3 ? '...' : ''} (${mismatchedItems.length} total mismatches)`);
         }
 
-        // Check if collection exists and validate dimension matches
-        let existingDimension;
-        try {
-            const collections = await this._request('GET', '/collections');
-            if (collections.result?.collections?.some(c => c.name === mainCollection)) {
-                const collectionInfo = await this._request('GET', `/collections/${mainCollection}`);
-                existingDimension = collectionInfo.result?.config?.params?.vectors?.size;
-            }
-        } catch (error) {
-             console.debug('[Qdrant] Could not check existing collection dimension:', error.message);
-        }
-        if (existingDimension && existingDimension !== expectedDimension) {
-            throw new Error(`[Qdrant] Vector dimension mismatch in ${mainCollection}: expected dim: ${existingDimension}, got ${expectedDimension}`);
-        }
-
-        // Ensure collection exists (use first vector's size)
-        const vectorSize = expectedDimension;
-        await this.ensureCollection(mainCollection, vectorSize);
+        await this.ensureCollection(collectionName, expectedDimension);
 
         // Format points for Qdrant with multitenancy payload
         // NOTE: Spread item.metadata FIRST so critical fields can override it
@@ -458,63 +475,22 @@ export class QdrantBackend {
      * @param {object} filters - Payload filters {type, sourceId, minImportance, timestampAfter, etc.}
      * @returns {Promise<Array>} Results with {hash, text, score, metadata}
      */
-    async queryCollection(collectionName, queryVector, topK = 10, filters = {}) {
+    async queryCollection(collectionName, queryVector, topK = 10, filters = {}, options = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
 
         collectionName = this._parseCollectionName(collectionName);
         const mainCollection = collectionName;
 
         try {
-            // Check if collection exists
-            const collections = await this._request('GET', '/collections');
-            const exists = collections.result?.collections?.some(c => c.name === mainCollection);
-            if (!exists) {
-                return [];
-            }
-
-            // Build filter conditions
-            const must = tenantConditions(mainCollection, filters);
-
-            if (filters.minImportance !== undefined) {
-                must.push({
-                    key: 'importance',
-                    range: { gte: filters.minImportance }
-                });
-            }
-
-            if (filters.timestampAfter !== undefined) {
-                must.push({
-                    key: 'timestamp',
-                    range: { gte: filters.timestampAfter }
-                });
-            }
-
-            if (filters.characterName) {
-                must.push({
-                    key: 'characterName',
-                    match: { value: filters.characterName }
-                });
-            }
-
-            if (filters.chatId) {
-                must.push({
-                    key: 'chatId',
-                    match: { value: filters.chatId }
-                });
-            }
-
-            if (filters.chunkGroup) {
-                must.push({
-                    key: 'chunkGroup.name',
-                    match: { value: filters.chunkGroup }
-                });
-            }
+            const must = queryConditions(mainCollection, filters);
 
             // Build search payload
             const searchPayload = {
                 vector: queryVector,
                 limit: topK,
                 with_payload: true,
+                with_vector: options.includeVectors === true,
+                score_threshold: options.threshold,
             };
 
             // Add filters if any
@@ -531,8 +507,10 @@ export class QdrantBackend {
                 text: result.payload.text,
                 score: result.score,
                 metadata: result.payload,
+                ...(options.includeVectors ? { vector: result.vector } : {}),
             }));
         } catch (error) {
+            if (error.status === 404) return [];
             console.error(`[Qdrant] Query failed for ${mainCollection}:`, error.message);
             throw error;
         }
@@ -557,207 +535,59 @@ export class QdrantBackend {
     async hybridQuery(collectionName, queryVector, keywords = [], topK = 10, options = {}, filters = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
 
-        collectionName = this._parseCollectionName(collectionName);
-        const mainCollection = collectionName;
-
-        console.log(`[Qdrant] Hybrid query START: collection=${mainCollection}, keywords=${keywords.length}, topK=${topK}`);
-
-        // Default options
+        const mainCollection = this._parseCollectionName(collectionName);
         const vectorWeight = options.vectorWeight ?? 0.5;
-        const keywordWeight = options.keywordWeight ?? options.textWeight ?? 0.5;
-        const fusionMethod = options.fusionMethod || 'rrf';
-        const rrfK = options.rrfK || 60;
-        const keywordBoost = options.keywordBoost || 1.5;
+        const terms = [...new Set(keywords.map(k => k.trim().toLowerCase()).filter(Boolean))];
+        const keywordWeight = terms.length ? options.keywordWeight ?? options.textWeight ?? 0.5 : 0;
+        if (!keywordWeight) return this.queryCollection(collectionName, queryVector, topK, filters);
 
-        console.log(`[Qdrant] Hybrid options: vectorWeight=${vectorWeight}, keywordWeight=${keywordWeight}, fusion=${fusionMethod}`);
+        const [vectors, lexical] = await Promise.all([
+            vectorWeight ? this.queryCollection(collectionName, queryVector, topK * 2, filters, { threshold: 0.1 }) : [],
+            this._keywordSearch(mainCollection, terms, filters, options.keywordBoost ?? 1.5),
+        ]);
+        return this._fuseResults(vectors, lexical, {
+            method: options.fusionMethod || 'rrf', vectorWeight, keywordWeight,
+            rrfK: Math.max(1, Number(options.rrfK) || 60), topK,
+        });
+    }
 
-        try {
-            // Check if collection exists
-            const collections = await this._request('GET', '/collections');
-            const exists = collections.result?.collections?.some(c => c.name === mainCollection);
-            if (!exists) {
-                console.warn(`[Qdrant] Hybrid query ABORT: Collection ${mainCollection} does not exist`);
-                return [];
+    async _keywordSearch(name, terms, filters, boost) {
+        const filter = {
+            must: queryConditions(name, filters),
+            should: [
+                ...terms.map(text => ({ key: 'text', match: { text } })),
+                { key: 'keywords', match: { any: terms } },
+            ],
+        };
+        const rows = [];
+        let offset;
+        // Bound broad common-word scans at 1,000 candidates.
+        for (let page = 0; page < 4; page++) {
+            let response;
+            try {
+                response = await this._request('POST', '/collections/' + name + '/points/scroll', {
+                    limit: 250, with_payload: true, with_vector: false, filter, offset,
+                });
+            } catch (error) {
+                if (error.status === 404) return [];
+                throw error;
             }
-
-            console.log(`[Qdrant] Collection ${mainCollection} exists, proceeding with hybrid search`);
-
-            // Build base filter conditions
-            const must = tenantConditions(mainCollection, filters);
-
-            if (filters.minImportance !== undefined) {
-                must.push({
-                    key: 'importance',
-                    range: { gte: filters.minImportance }
+            for (const { payload } of response.result?.points || []) {
+                const text = (payload.text || '').toLowerCase();
+                const tags = new Set((Array.isArray(payload.keywords) ? payload.keywords : [])
+                    .map(k => String(k?.text ?? k).toLowerCase()));
+                const hits = terms.filter(word => text.includes(word) || tags.has(word)).length;
+                if (hits) rows.push({
+                    hash: payload.hash, text: payload.text, metadata: payload,
+                    keywordScore: Math.min(1, hits / terms.length * boost), matchedKeywords: hits,
                 });
             }
-
-            if (filters.timestampAfter !== undefined) {
-                must.push({
-                    key: 'timestamp',
-                    range: { gte: filters.timestampAfter }
-                });
-            }
-
-            if (filters.characterName) {
-                must.push({
-                    key: 'characterName',
-                    match: { value: filters.characterName }
-                });
-            }
-
-            if (filters.chatId) {
-                must.push({
-                    key: 'chatId',
-                    match: { value: filters.chatId }
-                });
-            }
-
-            if (filters.chunkGroup) {
-                must.push({
-                    key: 'chunkGroup.name',
-                    match: { value: filters.chunkGroup }
-                });
-            }
-
-            // ================================================================
-            // STRATEGY 1: Vector Search (Semantic Similarity)
-            // ================================================================
-            const vectorPayload = {
-                vector: queryVector,
-                limit: topK * 2, // Fetch more for fusion
-                with_payload: true,
-                score_threshold: 0.1, // Filter very low scores
-            };
-
-            if (must.length > 0) {
-                vectorPayload.filter = { must: [...must] };
-            }
-
-            const vectorResponse = await this._request('POST', `/collections/${mainCollection}/points/search`, vectorPayload);
-            const vectorResults = (vectorResponse.result || []).map(result => ({
-                hash: result.payload.hash,
-                text: result.payload.text,
-                score: result.score,
-                vectorScore: result.score,
-                metadata: result.payload,
-            }));
-
-            console.log(`[Qdrant] Vector search complete: ${vectorResults.length} results`);
-
-            // ================================================================
-            // STRATEGY 2: Keyword Search (Full-Text Matching)
-            // ================================================================
-            let keywordResults = [];
-
-            if (keywords && keywords.length > 0) {
-                console.log(`[Qdrant] Starting keyword search with ${keywords.length} keywords: ${keywords.join(', ')}`);
-
-                // Build keyword filter using text matching on 'text' and 'keywords' payload fields
-                const keywordConditions = [];
-
-                for (const keyword of keywords) {
-                    // Search in text field (full-text)
-                    keywordConditions.push({
-                        key: 'text',
-                        match: { text: keyword }
-                    });
-
-                    // Search in keywords array field (stored keywords)
-                    keywordConditions.push({
-                        key: 'keywords',
-                        match: { any: [keyword] }
-                    });
-                }
-
-                // Scroll through points matching keyword filter
-                let offset = null;
-                const maxScrollIterations = 10;
-                let scrollCount = 0;
-
-                do {
-                    const scrollPayload = {
-                        limit: 100,
-                        with_payload: true,
-                        with_vector: false,
-                        filter: {
-                            must: [...must],
-                            should: keywordConditions,
-                        }
-                    };
-
-                    if (offset !== null) {
-                        scrollPayload.offset = offset;
-                    }
-
-                    const scrollResponse = await this._request('POST', `/collections/${mainCollection}/points/scroll`, scrollPayload);
-                    const points = scrollResponse.result?.points || [];
-
-                    // Calculate keyword match scores for each point
-                    for (const point of points) {
-                        const text = (point.payload.text || '').toLowerCase();
-                        const storedKeywords = (point.payload.keywords || []).map(k =>
-                            typeof k === 'string' ? k.toLowerCase() : (k.text || '').toLowerCase()
-                        );
-
-                        let matchCount = 0;
-                        for (const keyword of keywords) {
-                            const kw = keyword.toLowerCase();
-                            // Check text content
-                            if (text.includes(kw)) matchCount++;
-                            // Check stored keywords
-                            if (storedKeywords.some(sk => sk.includes(kw) || kw.includes(sk))) matchCount++;
-                        }
-
-                        if (matchCount > 0) {
-                            const keywordScore = Math.min(1.0, (matchCount / keywords.length) * keywordBoost);
-                            keywordResults.push({
-                                hash: point.payload.hash,
-                                text: point.payload.text,
-                                keywordScore: keywordScore,
-                                matchedKeywords: matchCount,
-                                metadata: point.payload,
-                            });
-                        }
-                    }
-
-                    offset = scrollResponse.result?.next_page_offset;
-                    scrollCount++;
-
-                    // Safety limit
-                    if (scrollCount >= maxScrollIterations) {
-                        console.warn(`[Qdrant] Keyword search exceeded max iterations (${maxScrollIterations})`);
-                        break;
-                    }
-
-                } while (offset !== null && offset !== undefined);
-
-                console.log(`[Qdrant] Keyword search complete: ${keywordResults.length} results`);
-            } else {
-                console.log(`[Qdrant] No keywords provided, skipping keyword search`);
-            }
-
-            // ================================================================
-            // STRATEGY 3: Fusion (Combine Vector + Keyword Results)
-            // ================================================================
-            console.log(`[Qdrant] Starting fusion: ${vectorResults.length} vector + ${keywordResults.length} keyword results`);
-
-            const fusedResults = this._fuseResults(vectorResults, keywordResults, {
-                method: fusionMethod,
-                vectorWeight,
-                keywordWeight,
-                rrfK,
-                topK,
-            });
-
-            console.log(`[Qdrant] Hybrid query: ${vectorResults.length} vector + ${keywordResults.length} keyword = ${fusedResults.length} fused results`);
-
-            return fusedResults;
-
-        } catch (error) {
-            console.error(`[Qdrant] Hybrid query failed for ${mainCollection}:`, error.message);
-            throw error;
+            offset = response.result?.next_page_offset;
+            if (offset == null) break;
         }
+        // Scroll order is point ID, never a measure of lexical relevance.
+        return rows.sort((a, b) => b.matchedKeywords - a.matchedKeywords ||
+            String(a.hash).localeCompare(String(b.hash)));
     }
 
     /**
@@ -804,13 +634,18 @@ export class QdrantBackend {
 
         // Calculate fused scores
         const fusedResults = Array.from(resultsMap.values()).map(result => {
-            let fusedScore;
+            let fusedScore, rawRrfScore;
 
             if (method === 'rrf') {
                 // Reciprocal Rank Fusion (RRF)
                 const vectorRRF = 1 / (rrfK + result.vectorRank);
                 const keywordRRF = 1 / (rrfK + result.keywordRank);
-                fusedScore = (vectorWeight * vectorRRF) + (keywordWeight * keywordRRF);
+                rawRrfScore = vectorWeight * vectorRRF + keywordWeight * keywordRRF;
+                // Raw RRF is at most 1/(k+1). Scale each rank by its actual
+                // evidence so VectHare's 0..1 thresholds remain meaningful.
+                const available = (vectorResults.length ? vectorWeight : 0) + (keywordResults.length ? keywordWeight : 0);
+                fusedScore = (rrfK + 1) * (vectorWeight * vectorRRF * result.vectorScore
+                    + keywordWeight * keywordRRF * result.keywordScore) / (available || 1);
             } else {
                 // Weighted linear combination
                 fusedScore = (vectorWeight * result.vectorScore) + (keywordWeight * result.keywordScore);
@@ -828,6 +663,7 @@ export class QdrantBackend {
                     keywordRank: result.keywordRank,
                     matchedKeywords: result.matchedKeywords || 0,
                     fusionMethod: method,
+                    rawRrfScore,
                 },
             };
         });
@@ -846,115 +682,59 @@ export class QdrantBackend {
      * @returns {Promise<Array>} Array of items with {hash, text, metadata, vector?}
      */
     async listItems(collectionName, filters = {}, options = {}) {
+        const page = await this.listPage(collectionName, filters, { ...options, limit: Number.MAX_SAFE_INTEGER });
+        return page.items;
+    }
+
+    /** Return numeric offset pagination and an optional opaque Qdrant cursor. */
+    async listPage(collectionName, filters = {}, options = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
-
-        collectionName = this._parseCollectionName(collectionName);
-        const mainCollection = collectionName;
-
+        // Discovery already has the exact database name from /collections.
+        const name = options.physicalName ? collectionName : this._parseCollectionName(collectionName);
+        const { limit = 100, offset = 0, hashesOnly, includeVectors } = options;
+        const must = tenantConditions(name, filters);
+        const filter = must.length ? { must } : undefined;
+        const items = [];
+        const endpoint = '/collections/' + name + '/points/';
+        let cursor = options.cursor;
+        let skipped = cursor == null ? 0 : offset;
         try {
-            // Check if collection exists
-            const collections = await this._request('GET', '/collections');
-            const exists = collections.result?.collections?.some(c => c.name === mainCollection);
-            if (!exists) {
-                return [];
-            }
-
-            // Build filter conditions
-            const must = tenantConditions(mainCollection, filters);
-
-            // Scroll through all points
-            const items = [];
-            let offset = null;
-
             do {
-                const scrollPayload = {
-                    limit: 100,
-                    with_payload: true,
-                    with_vector: options.includeVectors || false,
-                };
-
-                if (offset !== null) {
-                    scrollPayload.offset = offset;
+                const skip = skipped < offset;
+                const count = skip ? offset - skipped : limit - items.length;
+                const response = await this._request('POST', endpoint + 'scroll', {
+                    limit: Math.min(count, includeVectors && !skip ? 100 : 1000),
+                    with_payload: skip ? false : hashesOnly ? { include: ['hash'] } : options.fields || true,
+                    with_vector: !!includeVectors && !skip && !hashesOnly,
+                    filter, offset: cursor,
+                });
+                const points = response.result?.points || [];
+                if (skip) skipped += points.length;
+                else for (const { payload, vector } of points) {
+                    items.push(hashesOnly ? { hash: payload.hash } : {
+                        hash: payload.hash, text: payload.text, index: payload.index, metadata: payload,
+                        vector: includeVectors ? vector : undefined,
+                    });
                 }
-
-                // Add filters if any
-                if (must.length > 0) {
-                    scrollPayload.filter = { must };
-                }
-
-                const response = await this._request('POST', `/collections/${mainCollection}/points/scroll`, scrollPayload);
-
-                items.push(...(response.result?.points || []).map(p => ({
-                    hash: p.payload.hash,
-                    text: p.payload.text,
-                    metadata: p.payload,
-                    vector: options.includeVectors ? p.vector : undefined,
-                })));
-                offset = response.result?.next_page_offset;
-            } while (offset !== null && offset !== undefined);
-
-            console.log(">>> [Qdrant] Listed", items.length, "items from", mainCollection);
-            return items;
+                const next = response.result?.next_page_offset;
+                if (next != null && (next === cursor || !points.length)) throw new Error('Qdrant pagination stalled.');
+                cursor = next;
+            } while (cursor != null && items.length < limit);
+            const hasMore = cursor != null;
+            const total = hasMore
+                ? (await this._request('POST', endpoint + 'count', { exact: true, filter })).result.count
+                : skipped + items.length;
+            return { items, total, offset, limit, hasMore, nextCursor: cursor ?? undefined };
         } catch (error) {
-            console.error(`[Qdrant] Failed to list items from ${mainCollection}:`, error.message);
+            if (error.status === 404) return { items: [], total: 0, limit, offset, hasMore: false };
             throw error;
         }
     }
 
-    /**
-     * Get all saved hashes from a collection (MULTITENANCY)
-     * @param {string} collectionName - Collection name (always "vecthare_main")
-     * @param {object} filters - Payload filters {type, sourceId}
-     * @returns {Promise<number[]>} Array of hashes
-     */
+    /** Return the hashes without transferring vectors or chunk text. */
     async getSavedHashes(collectionName, filters = {}) {
-        if (!this.baseUrl) throw new Error('Qdrant not initialized');
-
-        collectionName = this._parseCollectionName(collectionName);
-        const mainCollection = collectionName;
-
-        try {
-            // Check if collection exists
-            const collections = await this._request('GET', '/collections');
-            const exists = collections.result?.collections?.some(c => c.name === mainCollection);
-            if (!exists) {
-                return [];
-            }
-
-            // Build filter conditions
-            const must = tenantConditions(mainCollection, filters);
-
-            // Scroll through all points to get hashes
-            const hashes = [];
-            let offset = null;
-
-            do {
-                const scrollPayload = {
-                    limit: 100,
-                    with_payload: { include: ['hash'] },
-                    with_vector: false,
-                };
-
-                if (offset !== null) {
-                    scrollPayload.offset = offset;
-                }
-
-                // Add filters if any
-                if (must.length > 0) {
-                    scrollPayload.filter = { must };
-                }
-
-                const response = await this._request('POST', `/collections/${mainCollection}/points/scroll`, scrollPayload);
-
-                hashes.push(...(response.result?.points || []).map(p => p.payload.hash));
-                offset = response.result?.next_page_offset;
-            } while (offset !== null && offset !== undefined);
-
-            return hashes;
-        } catch (error) {
-            console.error(`[Qdrant] Failed to get hashes from ${mainCollection}:`, error.message);
-            throw error;
-        }
+        const items = await this.listItems(collectionName, filters, { hashesOnly: true });
+        return items.map(item => item.hash);
     }
 
     /**
@@ -1181,7 +961,7 @@ export class QdrantBackend {
      * @param {number} hash - Item hash to update
      * @param {object} updates - Updated fields {text?, hash?, vector?, ...metadata}
      * @param {object} filters - Multitenancy filters {type, sourceId}
-     * @returns {Promise<void>}
+     * @returns {Promise<number|string>} The stored hash, including its original type on stable edits.
      */
     async updateItem(collectionName, hash, updates, filters = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
@@ -1192,7 +972,10 @@ export class QdrantBackend {
             throw new Error(`Item with hash ${hash} not found`);
         }
 
-        const newHash = normalizeHash(updates.hash ?? existing.hash);
+        if (updates.vector && existing.vector && updates.vector.length !== existing.vector.length) {
+            throw new Error('Embedding dimensions do not match the index.');
+        }
+        const newHash = updates.hash == null ? existing.hash : normalizeHash(updates.hash);
         const { type, sourceId, embeddingSource, embeddingModel } = existing.metadata;
         const tenant = { type, sourceId, embeddingSource, embeddingModel, ...filters };
         const replacement = {
@@ -1212,12 +995,13 @@ export class QdrantBackend {
             await this._request('PUT', `/collections/${this._parseCollectionName(collectionName)}/points?wait=true`, {
                 points: [{ id: existing.pointId, vector: replacement.vector, payload }],
             });
-            return;
+            return existing.hash;
         }
 
         // A failed embedding or upsert must leave the original point intact.
         await this.insertVectors(collectionName, [replacement], tenant);
         await this.deleteVectors(collectionName, [existing.hash], tenant);
+        return newHash;
     }
 
     /** Update metadata without changing the stored text, vector or tenant. */
@@ -1234,8 +1018,8 @@ export class QdrantBackend {
      * @param {object} filters - Payload filters
      * @returns {Promise<Array>} Results above threshold
      */
-    async queryVectors(collectionName, queryVector, topK, threshold, filters = {}) {
-        const results = await this.queryCollection(collectionName, queryVector, topK, filters);
+    async queryVectors(collectionName, queryVector, topK, threshold, filters = {}, options = {}) {
+        const results = await this.queryCollection(collectionName, queryVector, topK, filters, { ...options, threshold });
         // Filter by threshold
         return results.filter(r => r.score >= threshold);
     }
@@ -1249,8 +1033,7 @@ export class QdrantBackend {
     async getCollectionStats(collectionName, filters = {}) {
         if (!this.baseUrl) throw new Error('Qdrant not initialized');
 
-        collectionName = this._parseCollectionName(collectionName);
-        const mainCollection = collectionName;
+        const mainCollection = this._parseCollectionName(collectionName);
 
         try {
             // Check if collection exists
@@ -1298,7 +1081,7 @@ export class QdrantBackend {
 
             return {
                 chunkCount: items.length,
-                totalPoints: totalPoints, // Total in collection (all tenants)
+                totalPoints: mainCollection === SHARED_COLLECTION ? items.length : totalPoints,
                 totalCharacters,
                 totalTokens,
                 storageSize: 0, // Qdrant doesn't expose this easily

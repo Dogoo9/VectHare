@@ -19,4 +19,5 @@ test('health endpoint exposes the discovery-compatible plugin contract', async (
     assert.equal(response.available, true);
     assert.equal(response.plugin, 'similharity');
     assert.ok(response.features.includes('filesystem-discovery'));
+    assert.ok(response.features.includes('stable-hash-edits'));
 });

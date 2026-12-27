@@ -7,18 +7,63 @@
  * All chunk operations go through unified /chunks/* endpoints.
  * Backend is specified via `backend` parameter in request body.
  *
- * @version 3.2.1
+ * @version 3.3.0
  */
 
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import sanitize from 'sanitize-filename';
-import vectra from 'vectra';
-import qdrantBackend, { SHARED_COLLECTION } from './qdrant-backend.js';
+import { countIndexItems, getIndex, indexPath, modifyIndex, purgeIndexes } from './vectra-index.js';
+import defaultBackend, { isValidQdrantName, QdrantBackend, SHARED_COLLECTION } from './qdrant-backend.js';
+
+// Keep connection changes local to the SillyTavern account. A failed or
+// superseded initialization cannot redirect an in-flight request.
+const connections = new Map();
+const initializing = new Map();
+
+function userKey(req) {
+    return req.user?.directories?.root || req.user?.directories?.vectors;
+}
+
+function backendFor(req) {
+    return connections.get(userKey(req)) ?? defaultBackend;
+}
+
+async function initializeBackend(req, config) {
+    const key = userKey(req);
+    if (!key) throw new Error('Missing user directories.');
+    const client = new QdrantBackend();
+    initializing.set(key, client);
+    try {
+        await client.initialize(config);
+        if (initializing.get(key) !== client) throw new Error('Connection settings changed.');
+        connections.set(key, client);
+    } finally {
+        if (initializing.get(key) === client) initializing.delete(key);
+    }
+}
+
+function validVector(vector) {
+    return Array.isArray(vector) && vector.length > 0 && vector.every(Number.isFinite);
+}
+
+function checkDimensions(expected, actual) {
+    if (expected && expected.length !== actual?.length) throw new Error('Embedding dimensions do not match the index.');
+}
+
+async function embedItems(items, source, model, directories, req) {
+    const unique = [...new Map(items.map(item => [String(item.hash), item])).values()];
+    const missing = unique.filter(item => !item.vector);
+    const vectors = missing.length ? await getVectorsForSource(source, missing.map(item => item.text), model, directories, req) : [];
+    let index = 0;
+    const rows = unique.map(item => item.vector ? item : { ...item, vector: vectors[index++] });
+    for (const item of rows) checkDimensions(rows[0].vector, item.vector);
+    return rows;
+}
 
 const pluginName = 'similharity';
-const pluginVersion = '3.2.1';
+const pluginVersion = '3.3.0';
 const SUPPORTED_BACKENDS = new Set(['vectra', 'standard', 'qdrant']);
 const KEYWORD_STOPWORDS = new Set([
     'about', 'after', 'again', 'all', 'also', 'and', 'any', 'are', 'because', 'been', 'before', 'being', 'but', 'can',
@@ -49,7 +94,12 @@ export async function init(router) {
         // A shared request must never become an unfiltered operation. Older
         // clients supplied a raw Qdrant filter or only the insert metadata.
         const body = req.body;
-        if (qdrantBackend.isSharedCollection(body?.collectionId) && (backend === 'qdrant' || req.path === '/chunks/hybrid-query')) {
+        const qdrant = backend === 'qdrant' || /^\/chunks\/hybrid-query\/?$/i.test(req.path);
+        const collectionId = body?.collectionId ?? req.query?.collectionId;
+        if (qdrant && collectionId !== undefined && !isValidQdrantName(collectionId)) {
+            return res.status(400).json({ error: 'Invalid Qdrant collection name.' });
+        }
+        if (qdrant && defaultBackend.isSharedCollection(body?.collectionId)) {
             const legacyFilter = Array.isArray(body.filter?.must)
                 ? body.filter.must.find(condition => condition?.key === 'content_type') : null;
             const sourceId = body.filters?.sourceId ?? legacyFilter?.match?.value ?? body.items?.[0]?.metadata?.content_type;
@@ -66,7 +116,8 @@ export async function init(router) {
     // BACKEND HANDLER - Routes requests to appropriate backend
     // ========================================================================
 
-    async function getBackendHandler(backend) {
+    async function getBackendHandler(backend, req) {
+        const qdrantBackend = backendFor(req);
         switch (backend) {
             case 'vectra':
             case 'standard':
@@ -75,15 +126,15 @@ export async function init(router) {
 
                     list: async (collectionId, source, model, directories, options = {}) => {
                         const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await store?.listItems() ?? [];
 
                         // Apply pagination
                         const offset = options.offset || 0;
-                        const limit = options.limit || items.length;
+                        const limit = options.limit ?? items.length;
                         const paginatedItems = items.slice(offset, offset + limit);
 
                         return {
-                            items: paginatedItems.map(item => ({
+                            items: paginatedItems.map(item => options.hashesOnly ? { hash: item.metadata.hash } : ({
                                 hash: item.metadata.hash,
                                 text: item.metadata.text,
                                 index: item.metadata.index,
@@ -99,7 +150,7 @@ export async function init(router) {
 
                     get: async (collectionId, hash, source, model, directories) => {
                         const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await store?.listItems() ?? [];
                         const item = items.find(i => i.metadata.hash == hash);
                         if (!item) return null;
                         return {
@@ -112,111 +163,101 @@ export async function init(router) {
                     },
 
                     insert: async (collectionId, items, source, model, directories, req) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-
-                        // Generate embeddings if not provided
-                        let itemsWithVectors = [...items];
-                        const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
-
-                        if (itemsNeedingVectors.length > 0) {
-                            const texts = itemsNeedingVectors.map(i => i.text);
-                            const vectors = await getVectorsForSource(source, texts, model, directories, req);
-
-                            let vIndex = 0;
-                            itemsWithVectors = itemsWithVectors.map(item => {
-                                if (!item.vector) {
-                                    return { ...item, vector: vectors[vIndex++] };
-                                }
-                                return item;
-                            });
-                        }
-
-                        // Vectra generates a UUID when no ID is supplied. Replace
-                        // existing hashes in one update so retries are idempotent.
-                        const byHash = new Map(itemsWithVectors.map(item => [String(item.hash), item]));
-                        const existing = await store.listItems();
-                        await store.beginUpdate();
-                        for (const item of existing) {
-                            if (byHash.has(String(item.metadata.hash))) await store.deleteItem(item.id);
-                        }
-                        for (const item of byHash.values()) {
-                            await store.upsertItem({
-                                vector: item.vector,
-                                metadata: {
-                                    ...item.metadata,
-                                    hash: item.hash,
-                                    text: item.text,
-                                    index: item.index ?? item.metadata?.index,
-                                }
-                            });
-                        }
-                        await store.endUpdate();
+                        return modifyIndex(directories, collectionId, source, model, async store => {
+                            const itemsWithVectors = await embedItems(items, source, model, directories, req);
+                            // Vectra generates a UUID when no ID is supplied. Replace
+                            // existing hashes in one update so retries are idempotent.
+                            const byHash = new Set(itemsWithVectors.map(item => String(item.hash)));
+                            const existing = await store.listItems();
+                            checkDimensions(existing[0]?.vector, itemsWithVectors[0]?.vector);
+                            await store.beginUpdate();
+                            for (const item of existing) {
+                                if (byHash.has(String(item.metadata.hash))) await store.deleteItem(item.id);
+                            }
+                            for (const item of itemsWithVectors) {
+                                await store.upsertItem({
+                                    vector: item.vector,
+                                    metadata: {
+                                        ...item.metadata,
+                                        hash: item.hash,
+                                        text: item.text,
+                                        index: item.index ?? item.metadata?.index,
+                                    }
+                                });
+                            }
+                            await store.endUpdate();
+                        }, true);
                     },
 
                     updateText: async (collectionId, hash, newText, source, model, directories, req) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
-                        const item = items.find(i => i.metadata.hash == hash);
-                        if (!item) throw new Error('Chunk not found');
+                        return modifyIndex(directories, collectionId, source, model, async store => {
+                            const items = await store?.listItems() ?? [];
+                            const item = items.find(i => i.metadata.hash == hash);
+                            if (!item) throw new Error('Chunk not found');
 
-                        // Generate new embedding for the new text
-                        const newVector = await getEmbeddingForSource(source, newText, model, directories, req);
-                        const newHash = getStringHash(newText);
+                            // Generate new embedding for the new text
+                            const newVector = await getEmbeddingForSource(source, newText, model, directories, req);
+                            checkDimensions(item.vector, newVector);
+                            const newHash = req.body.preserveHash === true ? item.metadata.hash : getStringHash(newText);
 
-                        // Recompute Vectra's cached vector norm in the same update.
-                        await store.beginUpdate();
-                        await store.deleteItem(item.id);
-                        await store.upsertItem({
-                            id: item.id,
-                            vector: newVector,
-                            metadata: {
-                                ...item.metadata,
-                                hash: newHash,
-                                text: newText
-                            }
+                            // Recompute Vectra's cached vector norm in the same update.
+                            await store.beginUpdate();
+                            await store.deleteItem(item.id);
+                            await store.upsertItem({
+                                id: item.id,
+                                vector: newVector,
+                                metadata: {
+                                    ...item.metadata,
+                                    hash: newHash,
+                                    text: newText
+                                }
+                            });
+                            await store.endUpdate();
+
+                            return { oldHash: hash, newHash, text: newText };
                         });
-                        await store.endUpdate();
-
-                        return { oldHash: hash, newHash, text: newText };
                     },
 
                     updateMetadata: async (collectionId, hash, metadata, source, model, directories) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
-                        const item = items.find(i => i.metadata.hash == hash);
-                        if (!item) throw new Error('Chunk not found');
+                        return modifyIndex(directories, collectionId, source, model, async store => {
+                            const items = await store?.listItems() ?? [];
+                            const item = items.find(i => i.metadata.hash == hash);
+                            if (!item) throw new Error('Chunk not found');
 
-                        await store.beginUpdate();
-                        await store.upsertItem({
-                            id: item.id,
-                            vector: item.vector,
-                            metadata: {
-                                ...item.metadata,
-                                ...metadata,
-                                hash: item.metadata.hash, // Preserve hash
-                                text: item.metadata.text   // Preserve text
-                            }
+                            await store.beginUpdate();
+                            await store.upsertItem({
+                                id: item.id,
+                                vector: item.vector,
+                                metadata: {
+                                    ...item.metadata,
+                                    ...metadata,
+                                    hash: item.metadata.hash, // Preserve hash
+                                    text: item.metadata.text   // Preserve text
+                                }
+                            });
+                            await store.endUpdate();
+
+                            return { hash, metadata };
                         });
-                        await store.endUpdate();
-
-                        return { hash, metadata };
                     },
 
                     delete: async (collectionId, hashes, source, model, directories) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        return modifyIndex(directories, collectionId, source, model, async store => {
+                            const items = await store?.listItems() ?? [];
 
-                        const requested = new Set(hashes.map(String));
-                        const matches = items.filter(item => requested.has(String(item.metadata.hash)));
-                        if (!matches.length) return 0;
-                        await store.beginUpdate();
-                        for (const item of matches) await store.deleteItem(item.id);
-                        await store.endUpdate();
-                        return matches.length;
+                            const requested = new Set(hashes.map(String));
+                            const matches = items.filter(item => requested.has(String(item.metadata.hash)));
+                            if (!matches.length) return 0;
+                            await store.beginUpdate();
+                            for (const item of matches) await store.deleteItem(item.id);
+                            await store.endUpdate();
+                            return matches.length;
+                        });
                     },
 
                     query: async (collectionId, queryVector, topK, threshold, source, model, directories, options = {}) => {
-                        const store = await getIndex(directories, collectionId, source, model);
+                        const store = await getIndex(directories, collectionId, source, model, queryVector);
+                        if (!store) return [];
                         const results = await store.queryItems(queryVector, '', topK);
                         return results
                             .filter(r => r.score >= threshold)
@@ -229,16 +270,11 @@ export async function init(router) {
                             }));
                     },
 
-                    purge: async (collectionId, source, model, directories) => {
-                        const store = await getIndex(directories, collectionId, source, model);
-                        if (await store.isIndexCreated()) {
-                            await store.deleteIndex();
-                        }
-                    },
+                    purge: (collectionId, source, model, directories) => modifyIndex(directories, collectionId, source, model),
 
                     stats: async (collectionId, source, model, directories) => {
                         const store = await getIndex(directories, collectionId, source, model);
-                        const items = await store.listItems();
+                        const items = await store?.listItems() ?? [];
 
                         let totalCharacters = 0;
                         let totalTokens = 0;
@@ -264,18 +300,7 @@ export async function init(router) {
                         }
 
                         // Get file size
-                        const indexPath = model
-                            ? path.join(directories.vectors, sanitize(source), sanitize(collectionId), sanitize(model), 'index.json')
-                            : path.join(directories.vectors, sanitize(source), sanitize(collectionId), 'index.json');
-
-                        let storageSize = 0;
-                        try {
-                            const stat = await fs.stat(indexPath);
-                            storageSize = stat.size;
-                        } catch (e) {
-                            // File may not exist yet, which is fine
-                            console.debug(`[${pluginName}] Could not stat index file (may not exist): ${indexPath}`);
-                        }
+                        const storageSize = store ? (await fs.stat(indexPath(directories, collectionId, source, model))).size : 0;
 
                         return {
                             chunkCount: items.length,
@@ -297,18 +322,7 @@ export async function init(router) {
                     type: 'qdrant',
 
                     list: async (collectionId, source, model, directories, options = {}) => {
-                        const items = await qdrantBackend.listItems(collectionId, options.filters || {}, options);
-                        // Return same format as Vectra handler for consistency
-                        const offset = options.offset || 0;
-                        const limit = options.limit || items.length;
-                        const paginatedItems = items.slice(offset, offset + limit);
-                        return {
-                            items: paginatedItems,
-                            total: items.length,
-                            offset,
-                            limit,
-                            hasMore: offset + limit < items.length
-                        };
+                        return qdrantBackend.listPage(collectionId, options.filters || {}, options);
                     },
 
                     get: async (collectionId, hash, source, model, directories, filters = {}) => {
@@ -316,29 +330,7 @@ export async function init(router) {
                     },
 
                     insert: async (collectionId, items, source, model, directories, req, filters = {}) => {
-                        // Generate embeddings if not provided
-                        let itemsWithVectors = [...items];
-                        const itemsNeedingVectors = itemsWithVectors.filter(i => !i.vector);
-
-                        if (itemsNeedingVectors.length > 0) {
-                            console.log(`[Qdrant] Generating embeddings for ${itemsNeedingVectors.length} items`);
-                            const texts = itemsNeedingVectors.map(i => i.text);
-                            const vectors = await getVectorsForSource(source, texts, model, directories, req);
-
-                            let vIndex = 0;
-                            itemsWithVectors = itemsWithVectors.map(item => {
-                                if (!item.vector) {
-                                    const vector = vectors[vIndex++];
-                                    if (!vector || !Array.isArray(vector) || vector.length === 0) {
-                                        console.error(`[Qdrant] Failed to generate valid vector for item hash=${item.hash}, source=${source}, model=${model}`);
-                                        throw new Error(`Failed to generate embedding for item. Source: ${source}, Model: ${model}`);
-                                    }
-                                    return { ...item, vector };
-                                }
-                                return item;
-                            });
-                        }
-
+                        const itemsWithVectors = await embedItems(items, source, model, directories, req);
                         // Pass source and model for embedding tracking
                         await qdrantBackend.insertVectors(collectionId, itemsWithVectors, {
                             ...filters,
@@ -349,8 +341,9 @@ export async function init(router) {
 
                     updateText: async (collectionId, hash, newText, source, model, directories, req, filters = {}) => {
                         const newVector = await getEmbeddingForSource(source, newText, model, directories, req);
-                        const newHash = getStringHash(newText);
-                        await qdrantBackend.updateItem(collectionId, hash, { text: newText, hash: newHash, vector: newVector }, filters);
+                        const updates = { text: newText, vector: newVector };
+                        if (req.body.preserveHash !== true) updates.hash = getStringHash(newText);
+                        const newHash = await qdrantBackend.updateItem(collectionId, hash, updates, filters);
                         return { oldHash: hash, newHash, text: newText };
                     },
 
@@ -365,7 +358,7 @@ export async function init(router) {
                     },
 
                     query: async (collectionId, queryVector, topK, threshold, source, model, directories, options = {}) => {
-                        const results = await qdrantBackend.queryVectors(collectionId, queryVector, topK, threshold, options.filters || {});
+                        const results = await qdrantBackend.queryVectors(collectionId, queryVector, topK, threshold, options.filters || {}, options);
                         return results;
                     },
 
@@ -404,7 +397,7 @@ export async function init(router) {
             id: pluginName,
             version: pluginVersion,
             backends: ['vectra', 'qdrant'],
-            features: ['filesystem-discovery', 'collection-browser', 'vectra-full-metadata', 'qdrant']
+            features: ['filesystem-discovery', 'collection-browser', 'vectra-full-metadata', 'qdrant', 'hashes-only', 'query-multi', 'stable-hash-edits']
         });
     });
 
@@ -464,7 +457,7 @@ export async function init(router) {
     router.get('/collections', async (req, res) => {
         try {
             const vectorsPath = req.user.directories.vectors;
-            const allCollections = await scanAllSourcesForCollections(vectorsPath);
+            const allCollections = await scanAllSourcesForCollections(vectorsPath, backendFor(req));
 
             res.json({
                 success: true,
@@ -523,7 +516,7 @@ export async function init(router) {
         try {
             const { texts, source, model = '' } = req.body;
 
-            if (!texts || !Array.isArray(texts) || !source) {
+            if (!Array.isArray(texts) || texts.some(text => typeof text !== 'string') || !source) {
                 return res.status(400).json({ error: 'texts array and source are required' });
             }
 
@@ -558,7 +551,7 @@ export async function init(router) {
                     break;
 
                 case 'qdrant':
-                    healthy = await qdrantBackend.healthCheck();
+                    healthy = await backendFor(req).healthCheck();
                     message = healthy ? 'Qdrant connected' : 'Qdrant not available';
                     break;
 
@@ -590,7 +583,7 @@ export async function init(router) {
                     break;
 
                 case 'qdrant':
-                    await qdrantBackend.initialize(config);
+                    await initializeBackend(req, config);
                     res.json({ success: true, message: 'Qdrant initialized' });
                     break;
 
@@ -613,229 +606,13 @@ export async function init(router) {
         try {
             const collectionId = req.body?.collectionId || 'vecthare_main';
             const dryRun = req.body?.dryRun !== false;
-            const result = await qdrantBackend.migrateLegacyPointIds(collectionId, { dryRun });
+            const result = await backendFor(req).migrateLegacyPointIds(collectionId, { dryRun });
             res.json({ success: true, ...result });
         } catch (error) {
             console.error(`[${pluginName}] Qdrant migration error:`, error);
             res.status(500).json({ success: false, error: error.message });
         }
     });
-
-/**
- * Get multiple embeddings for texts from specified source
- */
-async function getVectorsForSource(source, texts, model, directories, req) {
-    // Applied here only, so stored text and keyword matching never see the prefix.
-    const prefix = req?.body?.embeddingPrefix;
-    if (typeof prefix === 'string' && prefix) texts = texts.map(text => prefix + text);
-
-    // Specialized batch handling
-    if (source === 'bananabread') {
-        // BananaBread llama.cpp-compatible endpoint
-        let apiUrl = req.body.apiUrl || 'http://localhost:8008';
-        let apiKey = req.body.apiKey || '';
-
-        if (!apiUrl || typeof apiUrl !== 'string' || apiUrl.trim() === '') {
-            throw new Error('BananaBread: apiUrl is missing or invalid. Configure the embedding URL in VectHare settings.');
-        }
-        apiUrl = apiUrl.trim();
-
-        let url;
-        try {
-            url = new URL(apiUrl);
-            url.pathname = '/embedding';
-        } catch (e) {
-            throw new Error(`BananaBread: Invalid URL format "${apiUrl}" - ${e.message}`);
-        }
-
-        const headers = { 'Content-Type': 'application/json' };
-        if (apiKey) {
-            headers['Authorization'] = `Bearer ${apiKey}`;
-        }
-
-        const BATCH_SIZE = 20;
-        const allEmbeddings = [];
-
-        try {
-            for (let i = 0; i < texts.length; i += BATCH_SIZE) {
-                const batchTexts = texts.slice(i, i + BATCH_SIZE);
-                // console.log(`[BananaBread] Processing batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(texts.length / BATCH_SIZE)} (${batchTexts.length} items)`);
-
-                const response = await fetch(url.toString(), {
-                    method: 'POST',
-                    headers: headers,
-                    body: JSON.stringify({ content: batchTexts }),
-                });
-
-                if (!response.ok) {
-                    const errorText = await response.text();
-                    throw new Error(`BananaBread: ${response.statusText} ${errorText}`);
-                }
-
-                const data = await response.json();
-                const embeddings = data.embedding;
-
-                if (!embeddings) {
-                    throw new Error('BananaBread: Invalid response format (missing embedding)');
-                }
-
-                if (Array.isArray(embeddings)) {
-                    // Check for single item flattened response
-                    if (batchTexts.length === 1 && typeof embeddings[0] === 'number') {
-                        allEmbeddings.push(embeddings);
-                    } else if (Array.isArray(embeddings[0])) {
-                        allEmbeddings.push(...embeddings);
-                    } else {
-                         // Some providers might return a single vector for batch of 1 as a flat array even if asked in batch mode
-                         if (batchTexts.length === 1 && Array.isArray(embeddings)) {
-                             allEmbeddings.push(embeddings);
-                         } else {
-                            throw new Error('BananaBread: Unexpected embedding format');
-                         }
-                    }
-                } else {
-                    throw new Error('BananaBread: Unexpected embedding format (not array)');
-                }
-            }
-
-            return allEmbeddings;
-
-        } catch (e) {
-            console.error(`[BananaBread] Batch embedding error:`, e);
-            throw e;
-        }
-    }
-
-    // Default fallback: sequential processing for other sources
-    const results = [];
-    for (const text of texts) {
-        results.push(await _getLegacySingleEmbedding(source, text, model, directories, req));
-    }
-    return results;
-}
-
-/**
- * Wrapper for single embedding (backwards compatibility)
- */
-async function getEmbeddingForSource(source, text, model, directories, req) {
-    const vectors = await getVectorsForSource(source, [text], model, directories, req);
-    return vectors[0];
-}
-
-/**
- * Helper function for KoboldCpp embedding generation
- * @param {string} text - Text to embed
- * @param {string} model - Model name
- * @param {object} req - Request object containing apiUrl
- * @returns {Promise<number[]>} Embedding vector
- */
-async function _getKoboldCppEmbedding(text, model, req) {
-    const apiUrl = req.body?.apiUrl || 'http://localhost:5001';
-
-    let url;
-    try {
-        url = new URL(apiUrl);
-        // Ensure we're hitting the embeddings endpoint
-        if (!url.pathname.includes('/embeddings')) {
-            url.pathname = url.pathname.replace(/\/?$/, '/v1/embeddings').replace(/\/+/g, '/');
-        }
-    } catch (e) {
-        throw new Error(`KoboldCpp: Invalid URL format "${apiUrl}" - ${e.message}`);
-    }
-
-    const response = await fetch(url.toString(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            input: text,
-            model: model || 'koboldcpp',
-        }),
-    });
-
-    if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`KoboldCpp: ${response.status} ${response.statusText} - ${errorText}`);
-    }
-
-    const data = await response.json();
-    // OpenAI format: { data: [{ embedding: [...] }] }
-    if (data?.data?.[0]?.embedding) {
-        return data.data[0].embedding;
-    }
-    // Fallback: direct embedding array
-    if (Array.isArray(data?.embedding)) {
-        return data.embedding;
-    }
-    throw new Error('KoboldCpp: Invalid response format - no embedding found');
-}
-
-/**
- * Legacy single embedding function (renamed)
- */
-async function _getLegacySingleEmbedding(source, text, model, directories, req) {
-    switch (source) {
-        case 'transformers': {
-            const { getTransformersVector } = await import('../../src/vectors/embedding.js');
-            return await getTransformersVector(text);
-        }
-        case 'openai':
-        case 'togetherai':
-        case 'mistral':
-        case 'electronhub':
-        case 'openrouter': {
-            const { getOpenAIVector } = await import('../../src/vectors/openai-vectors.js');
-            // ElectronHub requires a model name, provide default if empty
-            const effectiveModel = (source === 'electronhub' && !model) ? 'text-embedding-ada-002' : model;
-            return await getOpenAIVector(text, source, directories, effectiveModel);
-        }
-        case 'nomicai': {
-            const { getNomicAIVector } = await import('../../src/vectors/nomicai-vectors.js');
-            return await getNomicAIVector(text, source, directories);
-        }
-        case 'cohere': {
-            const { getCohereVector } = await import('../../src/vectors/cohere-vectors.js');
-            return await getCohereVector(text, true, directories, model);
-        }
-        case 'koboldcpp': {
-            return await _getKoboldCppEmbedding(text, model, req);
-        }
-        case 'ollama': {
-            const { getOllamaVector } = await import('../../src/vectors/ollama-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:11434';
-            const keep = req.body?.keep || false;
-            return await getOllamaVector(text, apiUrl, model, keep, directories);
-        }
-        case 'llamacpp': {
-            return await embedLlamaCpp(text, req.body?.apiUrl, model, directories);
-        }
-        case 'bananabread': {
-            // Legacy single-item fallback (should normally be handled by batch handler)
-            return (await getVectorsForSource(source, [text], model, directories, req))[0];
-        }
-        case 'vllm': {
-            const { getVllmVector } = await import('../../src/vectors/vllm-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:8000';
-            return await getVllmVector(text, apiUrl, model, directories);
-        }
-        case 'palm':
-        case 'vertexai': {
-            const googleVectors = await import('../../src/vectors/google-vectors.js');
-            if (source === 'palm') {
-                return await googleVectors.getMakerSuiteVector(text, model, req);
-            } else {
-                return await googleVectors.getVertexVector(text, model, req);
-            }
-        }
-        case 'extras': {
-            const { getExtrasVector } = await import('../../src/vectors/extras-vectors.js');
-            const extrasUrl = req.body?.extrasUrl || 'http://localhost:5100';
-            const extrasKey = req.body?.extrasKey || '';
-            return await getExtrasVector(text, extrasUrl, extrasKey);
-        }
-        default:
-            throw new Error(`Unknown vector source: ${source}`);
-    }
-}
 
     // ========================================================================
     // UNIFIED CHUNK ENDPOINTS
@@ -855,6 +632,8 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 model = '',
                 offset = 0,
                 limit = 100,
+                cursor,
+                hashesOnly = false,
                 includeVectors = false,
                 filters = {}
             } = req.body;
@@ -863,10 +642,15 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId is required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+                return res.status(400).json({ error: 'Invalid offset or limit.' });
+            }
+            const handler = await getBackendHandler(backend, req);
             const result = await handler.list(collectionId, source, model, req.user.directories, {
                 offset,
                 limit,
+                cursor,
+                hashesOnly: hashesOnly === true,
                 includeVectors,
                 filters
             });
@@ -902,7 +686,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                     return res.status(400).json({ error: 'Invalid filters JSON' });
                 }
             }
-            if (backend === 'qdrant' && qdrantBackend.isSharedCollection(collectionId)
+            if (backend === 'qdrant' && defaultBackend.isSharedCollection(collectionId)
                 && (typeof filters?.sourceId !== 'string' || !filters.sourceId.trim())) {
                 return res.status(400).json({ error: 'Shared Qdrant lookup requires a logical collection ID' });
             }
@@ -911,7 +695,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId is required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             const chunk = await handler.get(collectionId, hash, source, model, req.user.directories, filters);
 
             if (!chunk) {
@@ -945,12 +729,13 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             if (!collectionId) {
                 return res.status(400).json({ error: 'collectionId is required' });
             }
-            if (!Array.isArray(items) || items.some(item => item?.hash == null || typeof item.text !== 'string')) {
+            if (!Array.isArray(items) || items.some(item => item?.hash == null || typeof item.text !== 'string' ||
+                (item.vector != null && !validVector(item.vector)))) {
                 return res.status(400).json({ error: 'items array with hash and text is required' });
             }
 
-            const handler = await getBackendHandler(backend);
-            await handler.insert(collectionId, items, source, model, req.user.directories, req, filters);
+            const handler = await getBackendHandler(backend, req);
+            if (items.length) await handler.insert(collectionId, items, source, model, req.user.directories, req, filters);
 
             res.json({
                 success: true,
@@ -968,7 +753,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
     /**
      * PATCH /api/plugins/similharity/chunks/:hash/text
      * Update chunk text (triggers re-embedding)
-     * Body: { backend, collectionId, text, source?, model? }
+     * Body: { backend, collectionId, text, source?, model?, preserveHash? }
      */
     router.patch('/chunks/:hash/text', async (req, res) => {
         try {
@@ -986,7 +771,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId and text are required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             const result = await handler.updateText(collectionId, hash, text, source, model, req.user.directories, req, filters);
 
             res.json({
@@ -1022,7 +807,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId and metadata are required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             const result = await handler.updateMetadata(collectionId, hash, metadata, source, model, req.user.directories, filters);
 
             res.json({
@@ -1060,7 +845,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'hashes array is required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             const deleted = await handler.delete(collectionId, hashes, source, model, req.user.directories, filters);
 
             res.json({
@@ -1099,17 +884,20 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             if (!collectionId) {
                 return res.status(400).json({ error: 'collectionId is required' });
             }
+            if (!Number.isSafeInteger(topK) || topK < 1 || (queryVector != null && !validVector(queryVector))) {
+                return res.status(400).json({ error: 'Invalid topK or query vector.' });
+            }
             if (!queryVector && !searchText) {
                 return res.status(400).json({ error: 'queryVector or searchText is required' });
             }
 
+            const handler = await getBackendHandler(backend, req);
             // Get query vector if not provided
             let vector = queryVector;
             if (!vector && searchText) {
                 vector = await getEmbeddingForSource(source, searchText, model, req.user.directories, req);
             }
 
-            const handler = await getBackendHandler(backend);
             const results = await handler.query(collectionId, vector, topK, threshold, source, model, req.user.directories, {
                 includeVectors,
                 filters
@@ -1126,6 +914,56 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
         } catch (error) {
             console.error(`[${pluginName}] chunks/query error:`, error);
             res.status(500).json({ error: error.message });
+        }
+    });
+
+    // Resolve the embedding once and leave an ordered result for every target.
+    // A broken index must not erase valid hits from the other collections.
+    router.post('/chunks/query-multi', async (req, res) => {
+        try {
+            const {
+                backend = 'vectra', targets, source = 'transformers', model = '',
+                searchText, queryVector, topK = 10, threshold = 0, includeVectors = false,
+            } = req.body;
+            if (!Array.isArray(targets) || !targets.length || targets.length > 64 ||
+                !Number.isSafeInteger(topK) || topK < 1 || !Number.isFinite(threshold) ||
+                (queryVector != null ? !validVector(queryVector) : typeof searchText !== 'string' || !searchText.trim())) {
+                return res.status(400).json({ error: 'Invalid query or target count. Use 1 to 64 collections.' });
+            }
+            for (const target of targets) {
+                if (typeof target?.collectionId !== 'string' || !target.collectionId.trim()) {
+                    return res.status(400).json({ error: 'Missing collection ID.' });
+                }
+                if (backend === 'qdrant' && !isValidQdrantName(target.collectionId)) {
+                    return res.status(400).json({ error: 'Invalid Qdrant collection name.' });
+                }
+                if (backend === 'qdrant' && defaultBackend.isSharedCollection(target.collectionId) &&
+                    (typeof target.filters?.sourceId !== 'string' || !target.filters.sourceId.trim())) {
+                    return res.status(400).json({ error: 'Shared Qdrant requests require one logical collection ID' });
+                }
+            }
+            const handler = await getBackendHandler(backend, req);
+            const vector = queryVector ?? await getEmbeddingForSource(source, searchText, model, req.user.directories, req);
+            const results = new Array(targets.length);
+            let next = 0;
+            async function worker() {
+                while (next < targets.length && !res.destroyed) {
+                    const i = next++;
+                    const { collectionId, filters } = targets[i];
+                    try {
+                        results[i] = { results: await handler.query(collectionId, vector, topK, threshold,
+                            source, model, req.user.directories, { filters, includeVectors }) };
+                    } catch (error) {
+                        console.error('[similharity] Collection query failed:', error.message);
+                        results[i] = { error: 'Collection query failed.' };
+                    }
+                }
+            }
+            await Promise.all(Array.from({ length: Math.min(targets.length, 4) }, worker));
+            res.json({ success: true, results });
+        } catch (error) {
+            console.error('[similharity] Multi-query failed:', error.message);
+            res.status(500).json({ error: 'Multi-query failed.' });
         }
     });
 
@@ -1153,6 +991,9 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             if (!collectionId) {
                 return res.status(400).json({ error: 'collectionId is required' });
             }
+            if (!Number.isSafeInteger(topK) || topK < 1 || (queryVector != null && !validVector(queryVector))) {
+                return res.status(400).json({ error: 'Invalid topK or query vector.' });
+            }
             if (!queryVector && !searchText) {
                 return res.status(400).json({ error: 'queryVector or searchText is required' });
             }
@@ -1162,6 +1003,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: `Backend ${backend} does not support native hybrid query` });
             }
 
+            const qdrant = backendFor(req);
             // Generate embedding if searchText provided
             let vector = queryVector;
             if (!vector && searchText) {
@@ -1178,7 +1020,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 ...options
             };
 
-            const results = await qdrantBackend.hybridQuery(
+            const results = await qdrant.hybridQuery(
                 collectionId,
                 vector,
                 searchKeywords,
@@ -1228,7 +1070,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId is required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             await handler.purge(collectionId, source, model, req.user.directories, filters);
 
             res.json({
@@ -1250,9 +1092,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
      */
     router.post('/purge-all', async (req, res) => {
         try {
-            const vectorsPath = req.user.directories.vectors;
-            await fs.rm(vectorsPath, { recursive: true, force: true });
-            await fs.mkdir(vectorsPath, { recursive: true });
+            await purgeIndexes(req.user.directories);
             res.json({ success: true, message: 'All vectors purged' });
         } catch (error) {
             console.error(`[${pluginName}] purge-all error:`, error);
@@ -1280,8 +1120,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'query and documents array required' });
             }
 
-            const url = new URL(apiUrl);
-            url.pathname = '/v1/rerank';
+            const url = bananaBreadEndpoint(apiUrl, '/v1/rerank');
 
             // Default task description if not provided
             const finalTaskDescription = task_description || "Given the following document from a role play, which of the following documents are most relevant to it?";
@@ -1294,6 +1133,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
             const response = await fetch(url.toString(), {
                 method: 'POST',
                 headers: headers,
+                signal: AbortSignal.timeout(60000),
                 body: JSON.stringify({
                     query,
                     documents,
@@ -1335,7 +1175,7 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
                 return res.status(400).json({ error: 'collectionId is required' });
             }
 
-            const handler = await getBackendHandler(backend);
+            const handler = await getBackendHandler(backend, req);
             const stats = await handler.stats(collectionId, source, model, req.user.directories, filters);
 
             res.json({
@@ -1358,134 +1198,191 @@ async function _getLegacySingleEmbedding(source, text, model, directories, req) 
 // HELPER FUNCTIONS
 // ============================================================================
 
-async function embedLlamaCpp(text, apiUrl, model, directories) {
-    const { getLlamaCppVector } = await import('../../src/vectors/llamacpp-vectors.js');
-    const url = apiUrl || 'http://localhost:8080';
-    // Older SillyTavern builds predate the router model argument.
-    if (getLlamaCppVector.length === 3) return getLlamaCppVector(text, url, directories);
-    return getLlamaCppVector(text, url, model, directories);
+/**
+ * Get multiple embeddings for texts from specified source
+ */
+async function getVectorsForSource(source, texts, model, directories, req) {
+    const batchSize = 16;
+    const results = [];
+    for (let i = 0; i < texts.length; i += batchSize) {
+        const batch = texts.slice(i, i + batchSize);
+        const vectors = await embedBatch(source, batch, model, directories, req);
+        if (!Array.isArray(vectors) || vectors.length !== batch.length || vectors.some(v => !validVector(v))) {
+            throw new Error('Invalid embedding batch. Check the provider response.');
+        }
+        for (const vector of vectors) checkDimensions(results[0] ?? vectors[0], vector);
+        results.push(...vectors);
+    }
+    return results;
 }
 
-/**
- * Get vectra index for a collection
- */
-async function getIndex(directories, collectionId, source, model) {
-    const pathToFile = model
-        ? path.join(directories.vectors, sanitize(source), sanitize(collectionId), sanitize(model))
-        : path.join(directories.vectors, sanitize(source), sanitize(collectionId));
+function bananaBreadEndpoint(apiUrl, endpoint) {
+    const url = new URL(apiUrl);
+    // Accept a base URL, an OpenAI-style base ending in /v1, or a full
+    // endpoint URL. Preserve a reverse proxy's path and query parameters.
+    url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(?:v1(?:\/(?:embeddings|rerank))?|embedding)$/, '') + endpoint;
+    return url;
+}
 
-    const store = new vectra.LocalIndex(pathToFile);
+async function embedBatch(source, texts, model, directories, req) {
+    // Applied here only, so stored text and keyword matching never see the prefix.
+    const prefix = req?.body?.embeddingPrefix;
+    if (typeof prefix === 'string' && prefix) texts = texts.map(text => prefix + text);
 
-    if (!await store.isIndexCreated()) {
-        await store.createIndex();
+    // Specialized batch handling
+    if (source === 'bananabread') {
+        // BananaBread llama.cpp-compatible endpoint
+        let apiUrl = req.body.apiUrl || 'http://localhost:8008';
+        let apiKey = req.body.apiKey || '';
+
+        if (!apiUrl || typeof apiUrl !== 'string' || apiUrl.trim() === '') {
+            throw new Error('BananaBread: apiUrl is missing or invalid. Configure the embedding URL in VectHare settings.');
+        }
+        apiUrl = apiUrl.trim();
+
+        let url;
+        try {
+            url = bananaBreadEndpoint(apiUrl, '/embedding');
+        } catch (e) {
+            throw new Error(`BananaBread: Invalid URL format "${apiUrl}" - ${e.message}`);
+        }
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) {
+            headers['Authorization'] = `Bearer ${apiKey}`;
+        }
+
+        const response = await fetch(url.toString(), {
+            method: 'POST', headers,
+            body: JSON.stringify({ content: texts }),
+            signal: AbortSignal.timeout(60000),
+        });
+        if (!response.ok) throw new Error('BananaBread embedding request failed (HTTP ' + response.status + ').');
+        const { embedding } = await response.json();
+        return texts.length === 1 && typeof embedding?.[0] === 'number' ? [embedding] : embedding;
     }
 
-    return store;
-}
-
-/**
- * Get embedding for text from specified source
- */
-async function getEmbeddingForSource(source, text, model, directories, req) {
+    // Host adapters preserve authentication and response order. Use their
+    // single-item methods only on hosts without the corresponding batch API.
+    async function run(batch, single, ...args) {
+        if (batch) return batch(texts, ...args);
+        const vectors = [];
+        for (const text of texts) vectors.push(await single(text, ...args));
+        return vectors;
+    }
+    const url = req.body?.apiUrl;
     switch (source) {
         case 'transformers': {
-            const { getTransformersVector } = await import('../../src/vectors/embedding.js');
-            return await getTransformersVector(text);
+            const provider = await import('../../src/vectors/embedding.js');
+            return run(provider.getTransformersBatchVector, provider.getTransformersVector);
+        }
+        case 'llamacpp': {
+            const { getLlamaCppBatchVector: batch, getLlamaCppVector: single } = await import('../../src/vectors/llamacpp-vectors.js');
+            const base = url || 'http://localhost:8080';
+            // Older SillyTavern builds predate the router model argument.
+            return (batch ?? single).length === 3
+                ? run(batch, single, base, directories)
+                : run(batch, single, base, model, directories);
+        }
+        case 'ollama': {
+            const provider = await import('../../src/vectors/ollama-vectors.js');
+            return run(provider.getOllamaBatchVector, provider.getOllamaVector, url || 'http://localhost:11434', model, req.body?.keep || false, directories);
         }
         case 'openai':
         case 'togetherai':
         case 'mistral':
         case 'electronhub':
         case 'openrouter': {
-            const { getOpenAIVector } = await import('../../src/vectors/openai-vectors.js');
-            // ElectronHub requires a model name, provide default if empty
-            const effectiveModel = (source === 'electronhub' && !model) ? 'text-embedding-ada-002' : model;
-            return await getOpenAIVector(text, source, directories, effectiveModel);
-        }
-        case 'koboldcpp': {
-            return await _getKoboldCppEmbedding(text, model, req);
-        }
-        case 'nomicai': {
-            const { getNomicAIVector } = await import('../../src/vectors/nomicai-vectors.js');
-            return await getNomicAIVector(text, source, directories);
+            const provider = await import('../../src/vectors/openai-vectors.js');
+            const effectiveModel = source === 'electronhub' && !model ? 'text-embedding-ada-002' : model;
+            return run(provider.getOpenAIBatchVector, provider.getOpenAIVector, source, directories, effectiveModel);
         }
         case 'cohere': {
-            const { getCohereVector } = await import('../../src/vectors/cohere-vectors.js');
-            return await getCohereVector(text, true, directories, model);
-        }
-        case 'ollama': {
-            const { getOllamaVector } = await import('../../src/vectors/ollama-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:11434';
-            const keep = req.body?.keep || false;
-            return await getOllamaVector(text, apiUrl, model, keep, directories);
-        }
-        case 'llamacpp': {
-            return await embedLlamaCpp(text, req.body?.apiUrl, model, directories);
-        }
-        case 'bananabread': {
-            // BananaBread llama.cpp-compatible endpoint (no model param needed - uses server config)
-            let apiUrl = req.body.apiUrl || 'http://localhost:8008';
-            let apiKey = req.body.apiKey || '';
-
-            // Validate URL before attempting to use it
-            if (!apiUrl || typeof apiUrl !== 'string' || apiUrl.trim() === '') {
-                throw new Error('BananaBread: apiUrl is missing or invalid. Configure the embedding URL in VectHare settings.');
-            }
-            apiUrl = apiUrl.trim();
-
-            let url;
-            try {
-                url = new URL(apiUrl);
-                url.pathname = '/embedding';
-            } catch (e) {
-                throw new Error(`BananaBread: Invalid URL format "${apiUrl}" - ${e.message}`);
-            }
-
-            const headers = { 'Content-Type': 'application/json' };
-            if (apiKey) {
-                headers['Authorization'] = `Bearer ${apiKey}`;
-            }
-
-            const response = await fetch(url.toString(), {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify({ content: text }),
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`BananaBread: ${response.statusText} ${errorText}`);
-            }
-
-            const data = await response.json();
-            if (!Array.isArray(data?.embedding)) {
-                throw new Error('BananaBread: Invalid response format');
-            }
-            return data.embedding;
+            const provider = await import('../../src/vectors/cohere-vectors.js');
+            const isQuery = req.path !== '/chunks/insert' && !req.path?.endsWith('/text') && req.path !== '/batch-embeddings';
+            return run(provider.getCohereBatchVector, provider.getCohereVector, isQuery, directories, model);
         }
         case 'vllm': {
-            const { getVllmVector } = await import('../../src/vectors/vllm-vectors.js');
-            const apiUrl = req.body?.apiUrl || 'http://localhost:8000';
-            return await getVllmVector(text, apiUrl, model, directories);
+            const provider = await import('../../src/vectors/vllm-vectors.js');
+            return run(provider.getVllmBatchVector, provider.getVllmVector, url || 'http://localhost:8000', model, directories);
+        }
+        case 'nomicai': {
+            const provider = await import('../../src/vectors/nomicai-vectors.js');
+            return run(provider.getNomicAIBatchVector, provider.getNomicAIVector, source, directories);
         }
         case 'palm':
         case 'vertexai': {
-            const googleVectors = await import('../../src/vectors/google-vectors.js');
-            if (source === 'palm') {
-                return await googleVectors.getMakerSuiteVector(text, model, req);
-            } else {
-                return await googleVectors.getVertexVector(text, model, req);
-            }
+            const provider = await import('../../src/vectors/google-vectors.js');
+            return source === 'palm'
+                ? run(provider.getMakerSuiteBatchVector, provider.getMakerSuiteVector, model, req)
+                : run(provider.getVertexBatchVector, provider.getVertexVector, model, req);
         }
         case 'extras': {
-            const { getExtrasVector } = await import('../../src/vectors/extras-vectors.js');
-            const extrasUrl = req.body?.extrasUrl || 'http://localhost:5100';
-            const extrasKey = req.body?.extrasKey || '';
-            return await getExtrasVector(text, extrasUrl, extrasKey);
+            const provider = await import('../../src/vectors/extras-vectors.js');
+            return run(provider.getExtrasBatchVector, provider.getExtrasVector, req.body?.extrasUrl || 'http://localhost:5100', req.body?.extrasKey || '');
         }
+        case 'koboldcpp':
+            return run(null, _getKoboldCppEmbedding, model, req);
         default:
-            throw new Error(`Unknown vector source: ${source}`);
+            throw new Error('Unknown vector source.');
     }
+}
+
+/**
+ * Wrapper for single embedding (backwards compatibility)
+ */
+async function getEmbeddingForSource(source, text, model, directories, req) {
+    const vectors = await getVectorsForSource(source, [text], model, directories, req);
+    return vectors[0];
+}
+
+/**
+ * Helper function for KoboldCpp embedding generation
+ * @param {string} text - Text to embed
+ * @param {string} model - Model name
+ * @param {object} req - Request object containing apiUrl
+ * @returns {Promise<number[]>} Embedding vector
+ */
+async function _getKoboldCppEmbedding(text, model, req) {
+    const apiUrl = req.body?.apiUrl || 'http://localhost:5001';
+
+    let url;
+    try {
+        url = new URL(apiUrl);
+        // Ensure we're hitting the embeddings endpoint
+        if (!url.pathname.includes('/embeddings')) {
+            url.pathname = url.pathname.replace(/\/v1\/?$/, '');
+            url.pathname = url.pathname.replace(/\/?$/, '/v1/embeddings').replace(/\/+/g, '/');
+        }
+    } catch (e) {
+        throw new Error(`KoboldCpp: Invalid URL format "${apiUrl}" - ${e.message}`);
+    }
+
+    const response = await fetch(url.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(60000),
+        body: JSON.stringify({
+            input: text,
+            model: model || 'koboldcpp',
+        }),
+    });
+
+    if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`KoboldCpp: ${response.status} ${response.statusText} - ${errorText}`);
+    }
+
+    const data = await response.json();
+    // OpenAI format: { data: [{ embedding: [...] }] }
+    if (data?.data?.[0]?.embedding) {
+        return data.data[0].embedding;
+    }
+    // Fallback: direct embedding array
+    if (Array.isArray(data?.embedding)) {
+        return data.embedding;
+    }
+    throw new Error('KoboldCpp: Invalid response format - no embedding found');
 }
 
 /**
@@ -1504,7 +1401,7 @@ function getStringHash(str) {
 /**
  * Scan all sources for collections
  */
-async function scanAllSourcesForCollections(vectorsPath) {
+async function scanAllSourcesForCollections(vectorsPath, qdrantBackend) {
     const allCollections = [];
 
     try {
@@ -1533,7 +1430,7 @@ async function scanAllSourcesForCollections(vectorsPath) {
             vectraCollectionMap.get(key).totalChunks += chunkCount;
         }
 
-        for (const [key, collection] of vectraCollectionMap) {
+        for (const collection of vectraCollectionMap.values()) {
             if (!collection.id) continue;
 
             const primaryIndex = collection.indexes.reduce((best, curr) =>
@@ -1560,13 +1457,16 @@ async function scanAllSourcesForCollections(vectorsPath) {
         // Scan Qdrant (uses REST API, so check if initialized via baseUrl)
         try {
             if (qdrantBackend.baseUrl) {
-                const healthy = await qdrantBackend.healthCheck();
-                if (healthy) {
-                    const collections = await qdrantBackend.getCollections();
+                const collections = await qdrantBackend.getCollections();
+                if (collections.length) {
 
                     for (const collectionName of collections) {
-                        const items = await qdrantBackend.listItems(collectionName, {});
-                        console.log('Discovered Qdrant Collection:', collectionName + " " + items.length + " items");
+                        if (!isValidQdrantName(collectionName)) continue;
+                        const { items, total } = await qdrantBackend.listPage(collectionName, {}, {
+                            physicalName: true,
+                            limit: collectionName === SHARED_COLLECTION ? Number.MAX_SAFE_INTEGER : 1,
+                            fields: { include: ['content_type', 'embeddingSource', 'embeddingModel'] },
+                        });
 
                         if (collectionName === SHARED_COLLECTION) {
                             const tenants = new Map();
@@ -1601,7 +1501,7 @@ async function scanAllSourcesForCollections(vectorsPath) {
                             id: collectionName,
                             source: source,
                             backend: 'qdrant',
-                            chunkCount: items.length,
+                            chunkCount: total,
                             modelCount: 1
                         });
                     }
@@ -1634,7 +1534,7 @@ async function findAllIndexes(dir, relativePath = '') {
             if (entry.isDirectory()) {
                 const subResults = await findAllIndexes(fullPath, newRelativePath);
                 results.push(...subResults);
-            } else if (entry.name === 'index.json') {
+            } else if (entry.isFile() && entry.name === 'index.json') {
                 const pathParts = newRelativePath.split(path.sep);
                 if (pathParts.length >= 3) {
                     results.push({
@@ -1662,15 +1562,7 @@ async function findAllIndexes(dir, relativePath = '') {
  */
 async function getChunkCountFromIndex(indexPath) {
     try {
-        const modelDir = path.dirname(indexPath);
-        const store = new vectra.LocalIndex(modelDir);
-
-        if (!await store.isIndexCreated()) {
-            return 0;
-        }
-
-        const items = await store.listItems();
-        return items.length;
+        return await countIndexItems(indexPath);
     } catch (e) {
         console.warn(`[${pluginName}] Vectra: Failed to get chunk count from ${indexPath}:`, e.message);
         return 0;
@@ -1680,6 +1572,8 @@ async function getChunkCountFromIndex(indexPath) {
 export { extractSearchKeywords };
 
 export async function exit() {
+    initializing.clear();
+    connections.clear();
     console.log(`[${pluginName}] Plugin shutting down...`);
 }
 

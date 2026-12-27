@@ -170,3 +170,97 @@ test('metadata edits retain the original ID and tenant on legacy shared points',
         ...original, payload: { ...original.payload, importance: 0 },
     });
 });
+
+test('paged hash reads omit payload text and vectors, respect cursors and keep counts scoped', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://example.invalid';
+    const requests = [];
+    backend._request = async (_, endpoint, body) => {
+        requests.push({ endpoint, body });
+        assert.equal(body.filter.must[0].match.value, 'one');
+        if (endpoint.endsWith('/count')) return { result: { count: 3 } };
+        const hash = body.offset === 0 ? 3 : 1;
+        const points = Array.from({ length: hash === 3 ? 1 : 2 }, (_, i) => ({ payload: { hash: hash + i } }));
+        return { result: { points, next_page_offset: hash === 3 ? null : 0 } };
+    };
+    const target = { sourceId: 'one' };
+    const options = { limit: 2, hashesOnly: true, includeVectors: true };
+    const first = await backend.listPage('vecthare_multitenancy', target, options);
+    const second = await backend.listPage('vecthare_multitenancy', target, { ...options, cursor: first.nextCursor, offset: 2 });
+    assert.equal(first.nextCursor, 0);
+    assert.equal(first.total, 3);
+    assert.equal(second.hasMore, false);
+    assert.equal(second.total, 3);
+    assert.deepEqual([...first.items, ...second.items], [{ hash: 1 }, { hash: 2 }, { hash: 3 }]);
+    assert.deepEqual(requests[0].body.with_payload, { include: ['hash'] });
+    assert.equal(requests[0].body.with_vector, false);
+    assert.equal(requests.length, 3);
+});
+
+test('hybrid retrieval ranks lexical matches before fusion and exposes threshold-compatible confidence', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://example.invalid';
+    const seen = [];
+    backend._request = async (_, endpoint, data) => {
+        seen.push(endpoint);
+        assert.equal(data.filter.must[0].match.value, 'first');
+        const strong = { payload: { hash: 2, text: 'blue brass key' }, score: 0.91 };
+        if (endpoint.endsWith('/search')) return { result: [strong] };
+        return { result: { points: [{ payload: { hash: 1, text: 'blue', keywords: ['blue'] } }, strong] } };
+    };
+    const results = await backend.hybridQuery('vecthare_multitenancy', [1, 2], ['blue', 'brass', 'key'], 2, {}, { sourceId: 'first' });
+    assert.equal(results[0].hash, 2);
+    assert.equal(results[0].debug.keywordRank, 1);
+    assert.equal(results[1].debug.matchedKeywords, 1);
+    assert.ok(results[0].score >= 0.9 && results[0].score <= 1);
+    assert.equal(results[0].debug.rawRrfScore, 1 / 61);
+    assert.equal(seen.length, 2);
+});
+
+test('direct vector searches return empty only on missing collections and honour requested vectors', async t => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://example.invalid';
+    const requests = [];
+    t.mock.method(console, 'error', () => {});
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        requests.push([url, JSON.parse(options.body)]);
+        if (url.includes('/missing/')) return new Response('missing', { status: 404 });
+        if (url.includes('/invalid/')) return new Response('invalid', { status: 400 });
+        return Response.json({ result: [{ payload: { hash: 1, text: 'a' }, vector: [1, 2], score: 1 }] });
+    });
+    assert.deepEqual(await backend.queryCollection('missing', [1, 2]), []);
+    await assert.rejects(backend.queryCollection('invalid', [1, 2]), /400/);
+    const [row] = await backend.queryVectors('ok', [1, 2], 2, 0.7, {}, { includeVectors: true });
+    assert.deepEqual(row.vector, [1, 2]);
+    assert.equal(requests.length, 3);
+    assert.equal(requests.at(-1)[1].score_threshold, 0.7);
+});
+
+test('concurrent first writes share collection creation without scanning all collections', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://example.invalid';
+    const calls = [];
+    backend.createPayloadIndexes = async () => {};
+    backend._request = async (method, endpoint) => {
+        calls.push([method, endpoint]);
+        if (method === 'GET') throw Object.assign(new Error('missing'), { status: 404 });
+        return { result: {} };
+    };
+    await Promise.all([backend.ensureCollection('story', 4), backend.ensureCollection('story', 4)]);
+    assert.deepEqual(calls, [['GET', '/collections/story'], ['PUT', '/collections/story']]);
+});
+
+test('hybrid search and inserts strip only the registry prefix, retaining a provider-like logical ID', async () => {
+    const backend = new QdrantBackend();
+    backend.baseUrl = 'http://qdrant.test';
+    const endpoints = [];
+    backend._request = async (_, endpoint) => {
+        endpoints.push(endpoint);
+        return { result: endpoint.endsWith('/search') ? [] : { points: [] } };
+    };
+    const name = 'qdrant:ollama:openai:story';
+    await backend.hybridQuery(name, [1, 0], ['river']);
+    await backend.insertVectors(name, [{ hash: 1, vector: [1, 0], text: 'river' }]);
+    assert.equal(endpoints.length, 4);
+    assert.ok(endpoints.every(endpoint => endpoint.startsWith('/collections/openai:story')));
+});
